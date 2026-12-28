@@ -1,0 +1,6 @@
+{
+  "name": "SharePro",
+  "description": "Fast, end-to-end encrypted peer-to-peer file sharing for mobile and desktop with drag-and-drop, QR pairing, and unlimited file size support.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

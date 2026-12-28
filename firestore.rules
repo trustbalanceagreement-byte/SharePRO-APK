@@ -1,0 +1,107 @@
+rules_version = '2';
+
+// SharePro Firestore Security Rules
+// Project: sharepro-d1a91
+// Copy and publish these rules in Firebase Console -> Firestore Database -> Rules.
+//
+// Security notes:
+// - All file contents and manifests are end-to-end encrypted (AES-256-GCM) in the browser
+//   before touching Firestore. The decryption key stays strictly in the URL #k= fragment.
+// - Top-level room listing is disabled so strangers cannot enumerate active transfer codes.
+// - Document sizes and schemas are strictly bounded to prevent abuse.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isValidRoomCode(code) {
+      return code.matches('^[A-Z0-9]{6}$');
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 6 && id.size() <= 40 && id.matches('^[A-Za-z0-9_-]+$');
+    }
+
+    function isValidLabel(label) {
+      return label is string && label.size() >= 1 && label.size() <= 40;
+    }
+
+    match /rooms/{roomCode} {
+      // Allow direct lookup by exact 6-char room code only (no listing/enumeration)
+      allow get: if isValidRoomCode(roomCode);
+      allow list: if false;
+
+      allow create: if isValidRoomCode(roomCode)
+        && request.resource.data.keys().hasOnly([
+          'roomCode', 'senderId', 'senderLabel', 'status', 'createdAt', 'lastActivityAt'
+        ])
+        && request.resource.data.roomCode == roomCode
+        && isValidId(request.resource.data.senderId)
+        && isValidLabel(request.resource.data.senderLabel)
+        && request.resource.data.status == 'open'
+        && request.resource.data.createdAt is number
+        && request.resource.data.lastActivityAt is number;
+
+      allow update: if isValidRoomCode(roomCode)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'lastActivityAt'])
+        && (request.resource.data.status == 'open' || request.resource.data.status == 'closed')
+        && request.resource.data.lastActivityAt is number;
+
+      allow delete: if isValidRoomCode(roomCode);
+
+      match /peers/{peerId} {
+        allow get, list: if isValidRoomCode(roomCode);
+
+        allow create, update: if isValidRoomCode(roomCode)
+          && isValidId(peerId)
+          && request.resource.data.keys().hasOnly(['id', 'role', 'label', 'joinedAt'])
+          && request.resource.data.id == peerId
+          && (request.resource.data.role == 'sender' || request.resource.data.role == 'receiver')
+          && isValidLabel(request.resource.data.label)
+          && request.resource.data.joinedAt is number;
+
+        allow delete: if isValidRoomCode(roomCode) && isValidId(peerId);
+      }
+
+      match /messages/{msgId} {
+        allow get, list: if isValidRoomCode(roomCode);
+
+        allow create: if isValidRoomCode(roomCode)
+          && request.resource.data.keys().hasOnly([
+            'fromId', 'targetId', 'fromRole', 'type', 'payloadJson', 'createdAt'
+          ])
+          && isValidId(request.resource.data.fromId)
+          && isValidId(request.resource.data.targetId)
+          && (request.resource.data.fromRole == 'sender' || request.resource.data.fromRole == 'receiver')
+          && (request.resource.data.type == 'signal' || request.resource.data.type == 'control')
+          && request.resource.data.payloadJson is string
+          && request.resource.data.payloadJson.size() <= 131072
+          && request.resource.data.createdAt is number;
+
+        allow update: if false;
+        allow delete: if isValidRoomCode(roomCode);
+      }
+
+      match /chunks/{chunkId} {
+        allow get, list: if isValidRoomCode(roomCode);
+
+        allow create: if isValidRoomCode(roomCode)
+          && request.resource.data.keys().hasOnly([
+            'fromId', 'targetId', 'seq', 'dataBase64', 'createdAt'
+          ])
+          && isValidId(request.resource.data.fromId)
+          && isValidId(request.resource.data.targetId)
+          && request.resource.data.seq is int
+          && request.resource.data.seq >= 0
+          && request.resource.data.dataBase64 is string
+          && request.resource.data.dataBase64.size() <= 200000
+          && request.resource.data.createdAt is number;
+
+        allow update: if false;
+        allow delete: if isValidRoomCode(roomCode);
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
