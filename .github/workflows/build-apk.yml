@@ -130,6 +130,25 @@ jobs:
             echo "::error::$APK_PATH does not have a .apk extension."
             exit 1
           fi
+          APK_BYTES="$(wc -c < "$APK_PATH")"
+          echo "APK size: ${APK_BYTES} bytes"
+          if (( APK_BYTES < 500000 )); then
+            echo "::error::APK is unexpectedly small (${APK_BYTES} bytes)."
+            exit 1
+          fi
+          unzip -tq "$APK_PATH"
+          ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -n "$ANDROID_SDK" && -d "${ANDROID_SDK}/build-tools" ]]; then
+            BUILD_TOOLS_DIR="$(find "${ANDROID_SDK}/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1 || true)"
+            if [[ -n "$BUILD_TOOLS_DIR" && -x "${BUILD_TOOLS_DIR}/apksigner" ]]; then
+              "${BUILD_TOOLS_DIR}/apksigner" verify --verbose "$APK_PATH"
+            else
+              echo "::warning::apksigner not found in ${ANDROID_SDK}/build-tools."
+            fi
+            if [[ -n "$BUILD_TOOLS_DIR" && -x "${BUILD_TOOLS_DIR}/aapt2" ]]; then
+              "${BUILD_TOOLS_DIR}/aapt2" dump badging "$APK_PATH" | head -n 25
+            fi
+          fi
           ls -lh "$APK_PATH"
 
       - name: Upload debug APK artifact

@@ -9,8 +9,8 @@ android {
     defaultConfig {
         applicationId = "com.sharepro.app"
         minSdk = 24
-        targetSdk = 36
-        versionCode = 1
+        targetSdk = 35
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
         versionName = "1.0.0"
     }
 
@@ -23,6 +23,9 @@ android {
                 keyAlias = "androiddebugkey"
                 keyPassword = "android"
             }
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
         }
     }
 
