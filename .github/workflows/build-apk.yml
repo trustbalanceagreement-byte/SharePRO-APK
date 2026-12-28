@@ -24,7 +24,7 @@ jobs:
 
       - name: Build web app assets for Android WebView
         run: |
-          npm install --no-audit --no-fund
+          npm install --legacy-peer-deps --no-audit --no-fund
           npm run build
           test -f dist/index.html
           rm -rf app/src/main/assets/www
