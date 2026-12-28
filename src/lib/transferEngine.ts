@@ -19,6 +19,7 @@ import {
   encryptChunkFrame,
 } from './crypto';
 import { db, diagnoseFirestoreError, formatFirebaseError } from './firebase';
+import { StreamingSha256 } from './streamingSha256';
 import type { NetworkRouteKind, TransportMode } from '../types/share';
 
 export const TURBO_CHANNEL_COUNT = 4;
@@ -1186,7 +1187,8 @@ export class PeerLink {
     if (this.transport === 'p2p' && this.pc?.sctp?.maxMessageSize) {
       const safe = Math.floor(this.pc.sctp.maxMessageSize) - 64;
       if (safe > 16 * 1024) {
-        return Math.min(CHUNK_SIZE_BYTES, safe);
+        // Dynamically scale P2P chunks from 64 KB up to 1 MB based on negotiated SCTP maxMessageSize
+        return Math.min(safe, 1024 * 1024);
       }
     }
     return CHUNK_SIZE_BYTES;
@@ -1326,6 +1328,36 @@ export class PeerLink {
   }
 }
 
+async function computeStreamingFileSha256(
+  file: File,
+  shouldCancel: () => boolean
+): Promise<string> {
+  const hasher = new StreamingSha256();
+  if (typeof file.stream === 'function') {
+    const reader = file.stream().getReader();
+    try {
+      while (true) {
+        if (shouldCancel()) throw new Error('CANCELLED');
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          hasher.update(value);
+        }
+      }
+      return hasher.digestHex();
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  const sliceSize = 256 * 1024;
+  for (let offset = 0; offset < file.size; offset += sliceSize) {
+    if (shouldCancel()) throw new Error('CANCELLED');
+    const buf = new Uint8Array(await file.slice(offset, Math.min(offset + sliceSize, file.size)).arrayBuffer());
+    hasher.update(buf);
+  }
+  return hasher.digestHex();
+}
+
 export async function streamEncryptedFile(params: {
   file: File;
   fileIndex: number;
@@ -1335,24 +1367,44 @@ export async function streamEncryptedFile(params: {
   shouldPause: () => boolean;
   shouldCancel: () => boolean;
   onProgress: (bytesSentForFile: number) => void;
-}): Promise<number> {
-  const { file, fileIndex, key, link, turboEnabled, shouldPause, shouldCancel, onProgress } = params;
+  onEncryptedFrame?: (chunkIndex: number, frame: Uint8Array) => void;
+}): Promise<{ bytesSent: number; sha256: string }> {
+  const {
+    file,
+    fileIndex,
+    key,
+    link,
+    turboEnabled,
+    shouldPause,
+    shouldCancel,
+    onProgress,
+    onEncryptedFrame,
+  } = params;
   const chunkSize = link.getMaxChunkSizeBytes();
   const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
 
-  const readAndEncrypt = async (chunkIndex: number): Promise<{ frame: Uint8Array; end: number; len: number }> => {
+  const readChunkBytes = async (start: number, end: number): Promise<Uint8Array> => {
+    const slice = file.slice(start, end);
+    const arrayBuffer = await slice.arrayBuffer();
+    return new Uint8Array(arrayBuffer);
+  };
+
+  const readAndEncrypt = async (
+    chunkIndex: number
+  ): Promise<{ frame: Uint8Array; end: number; len: number; raw: Uint8Array }> => {
     const start = chunkIndex * chunkSize;
     const end = Math.min(start + chunkSize, file.size);
-    const arrayBuffer = await file.slice(start, end).arrayBuffer();
-    const chunkBytes = new Uint8Array(arrayBuffer);
-    const frame = await encryptChunkFrame(key, fileIndex, chunkIndex, chunkBytes);
-    return { frame, end, len: end - start };
+    const raw = await readChunkBytes(start, end);
+    const frame = await encryptChunkFrame(key, fileIndex, chunkIndex, raw);
+    onEncryptedFrame?.(chunkIndex, frame);
+    return { frame, end, len: end - start, raw };
   };
 
   // Relay fallback: pipeline concurrent encrypted uploads while preserving strict sequence order
   if (link.mode === 'relay') {
     const RELAY_CONCURRENCY = isMobileOrWebView() ? 4 : 6;
     const inFlight = new Set<Promise<void>>();
+    const hasher = new StreamingSha256();
     let sentBytes = 0;
 
     for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
@@ -1364,7 +1416,8 @@ export async function streamEncryptedFile(params: {
         await new Promise((r) => window.setTimeout(r, 80));
       }
 
-      const { frame, len } = await readAndEncrypt(chunkIndex);
+      const { frame, len, raw } = await readAndEncrypt(chunkIndex);
+      hasher.update(raw);
       // Call sendEncryptedFrame synchronously so sequence numbers stay strictly ordered
       const uploadPromise = link.sendEncryptedFrame(frame).then(() => {
         sentBytes += len;
@@ -1382,16 +1435,18 @@ export async function streamEncryptedFile(params: {
     }
 
     await Promise.all(inFlight);
-    return file.size;
+    return { bytesSent: file.size, sha256: hasher.digestHex() };
   }
 
   // Turbo multi-channel P2P: stripe chunks in parallel across up to 4 open ordered DataChannels
+  // while computing SHA-256 concurrently via ReadableStream with O(1) RAM overhead
   const turboWorkers = Math.min(TURBO_CHANNEL_COUNT, link.activeChannelCount);
   const useTurbo = turboEnabled ? file.size > 256 * 1024 : file.size > 2 * 1024 * 1024;
   if (link.mode === 'p2p' && turboWorkers > 1 && useTurbo) {
     let nextChunk = 0;
     let sentBytes = 0;
     let firstError: unknown = null;
+    const hashPromise = computeStreamingFileSha256(file, () => shouldCancel() || firstError !== null);
 
     const worker = async (workerId: number) => {
       while (firstError === null) {
@@ -1427,11 +1482,14 @@ export async function streamEncryptedFile(params: {
     if (firstError !== null) {
       throw firstError;
     }
-    return file.size;
+    const sha256 = await hashPromise;
+    return { bytesSent: file.size, sha256 };
   }
 
-  // Single-channel P2P: double-buffered read/encrypt ahead of DataChannel send
-  let nextPromise: Promise<{ frame: Uint8Array; end: number; len: number }> | null = readAndEncrypt(0);
+  // Single-channel P2P: double-buffered read/encrypt ahead of DataChannel send with inline SHA-256
+  const hasher = new StreamingSha256();
+  let nextPromise: Promise<{ frame: Uint8Array; end: number; len: number; raw: Uint8Array }> | null =
+    readAndEncrypt(0);
   let lastEnd = 0;
 
   for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
@@ -1445,13 +1503,14 @@ export async function streamEncryptedFile(params: {
 
     const current = await (nextPromise ?? readAndEncrypt(chunkIndex));
     nextPromise = chunkIndex + 1 < totalChunks ? readAndEncrypt(chunkIndex + 1) : null;
+    hasher.update(current.raw);
 
     await link.sendEncryptedFrame(current.frame, 0);
     lastEnd = current.end;
     onProgress(lastEnd);
   }
 
-  return lastEnd;
+  return { bytesSent: lastEnd, sha256: hasher.digestHex() };
 }
 
 export { decryptChunkFrame, CHUNK_SIZE_BYTES };
@@ -1584,4 +1643,67 @@ export async function openOpfsWriter(suggestedName: string): Promise<OpfsWriterH
   } catch {
     return null;
   }
+}
+
+function uint8ToStandardBase64(bytes: Uint8Array): string {
+  const step = 0x4000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.byteLength; i += step) {
+    const sub = bytes.subarray(i, Math.min(i + step, bytes.byteLength));
+    parts.push(String.fromCharCode(...sub));
+  }
+  return btoa(parts.join(''));
+}
+
+/**
+ * Direct zero-RAM Android Downloads writer via native MediaStore bridge.
+ * Writes arriving decrypted chunks straight to the phone's Downloads folder (IS_PENDING=1)
+ * and only publishes the final file after SHA-256 verification succeeds.
+ */
+export function openAndroidDiskWriter(
+  suggestedName: string,
+  mimeType = 'application/octet-stream'
+): DiskWriterHandle | null {
+  if (typeof window === 'undefined') return null;
+  const bridge = window.ShareProAndroid;
+  if (
+    !bridge ||
+    typeof bridge.startDownload !== 'function' ||
+    typeof bridge.writeChunk !== 'function' ||
+    typeof bridge.finishDownload !== 'function' ||
+    typeof bridge.cancelDownload !== 'function'
+  ) {
+    return null;
+  }
+
+  const downloadId = bridge.startDownload(suggestedName, mimeType || 'application/octet-stream');
+  if (!downloadId) return null;
+
+  const ANDROID_SLICE_BYTES = 256 * 1024;
+  let closed = false;
+
+  return {
+    write: async (chunk: Uint8Array) => {
+      if (closed || chunk.byteLength === 0) return;
+      for (let offset = 0; offset < chunk.byteLength; offset += ANDROID_SLICE_BYTES) {
+        const sub = chunk.subarray(offset, Math.min(offset + ANDROID_SLICE_BYTES, chunk.byteLength));
+        const ok = bridge.writeChunk!(downloadId, uint8ToStandardBase64(sub));
+        if (!ok) {
+          closed = true;
+          bridge.cancelDownload!(downloadId);
+          throw new Error('Android storage write failed. Check available space.');
+        }
+      }
+    },
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      bridge.finishDownload!(downloadId);
+    },
+    abort: async () => {
+      if (closed) return;
+      closed = true;
+      bridge.cancelDownload!(downloadId);
+    },
+  };
 }

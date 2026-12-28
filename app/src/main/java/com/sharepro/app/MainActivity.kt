@@ -511,6 +511,46 @@ class MainActivity : AppCompatActivity() {
         fun requestNotificationPermission() {
             runOnUiThread { ensureNotificationPermission() }
         }
+
+        @JavascriptInterface
+        fun startBackgroundTransfer(rawTitle: String, rawDetail: String) {
+            val intent = Intent(this@MainActivity, TransferForegroundService::class.java).apply {
+                action = TransferForegroundService.ACTION_START
+                putExtra(TransferForegroundService.EXTRA_TITLE, rawTitle.trim().take(100))
+                putExtra(TransferForegroundService.EXTRA_DETAIL, rawDetail.trim().take(200))
+                putExtra(TransferForegroundService.EXTRA_PROGRESS, -1)
+            }
+            try {
+                ContextCompat.startForegroundService(this@MainActivity, intent)
+            } catch (_: Exception) {
+                // Restricted background start on Android 12+
+            }
+        }
+
+        @JavascriptInterface
+        fun updateBackgroundTransfer(rawTitle: String, rawDetail: String, progressPercent: Int) {
+            val clamped = progressPercent.coerceIn(0, 100)
+            val intent = Intent(this@MainActivity, TransferForegroundService::class.java).apply {
+                action = TransferForegroundService.ACTION_UPDATE
+                putExtra(TransferForegroundService.EXTRA_TITLE, rawTitle.trim().take(100))
+                putExtra(TransferForegroundService.EXTRA_DETAIL, rawDetail.trim().take(200))
+                putExtra(TransferForegroundService.EXTRA_PROGRESS, clamped)
+            }
+            try {
+                ContextCompat.startForegroundService(this@MainActivity, intent)
+            } catch (_: Exception) {
+                // Restricted background start on Android 12+
+            }
+        }
+
+        @JavascriptInterface
+        fun stopBackgroundTransfer() {
+            try {
+                stopService(Intent(this@MainActivity, TransferForegroundService::class.java))
+            } catch (_: Exception) {
+                // Ignore
+            }
+        }
     }
 
     private fun createNotificationChannel() {
@@ -595,6 +635,10 @@ class MainActivity : AppCompatActivity() {
                 item.stream.close()
             } catch (_: Exception) {
             }
+        }
+        try {
+            stopService(Intent(this, TransferForegroundService::class.java))
+        } catch (_: Exception) {
         }
         pendingPermissionRequest?.deny()
         pendingPermissionRequest = null

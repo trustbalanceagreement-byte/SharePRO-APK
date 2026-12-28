@@ -78,9 +78,11 @@ import {
   unlockAudio,
 } from './lib/sounds';
 import {
+  notifyAndroidTransferActive,
   requestTransferNotificationPermission,
   sendTransferNotification,
 } from './lib/notifications';
+import { StreamingSha256 } from './lib/streamingSha256';
 import { useScreenWakeLock } from './lib/wakeLock';
 import {
   PeerLink,
@@ -88,6 +90,7 @@ import {
   fetchIceServers,
   generateUniqueRoomCode,
   getAvailableStorageBytes,
+  openAndroidDiskWriter,
   openDiskWriter,
   openOpfsWriter,
   streamEncryptedFile,
@@ -317,6 +320,8 @@ export default function App() {
   const senderUsePassRef = useRef(false);
   const recentRoomCodesRef = useRef<Set<string>>(new Set());
   const pendingStartPeerIdRef = useRef<string | null>(null);
+  const senderFrameCacheRef = useRef<Map<string, Uint8Array>>(new Map());
+  const senderFrameCacheBytesRef = useRef<number>(0);
 
   const receiverSocketRef = useRef<ShareSocketClient | null>(null);
   const receiverLinkRef = useRef<PeerLink | null>(null);
@@ -336,6 +341,10 @@ export default function App() {
   const receiverDiskWritersRef = useRef<Map<number, DiskWriterHandle>>(new Map());
   const receiverOpfsWritersRef = useRef<Map<number, OpfsWriterHandle>>(new Map());
   const receiverBytesByFileRef = useRef<Map<number, number>>(new Map());
+  const receiverHashersRef = useRef<Map<number, StreamingSha256>>(new Map());
+  const receiverExpectedShaRef = useRef<Map<number, string>>(new Map());
+  const receiverGapTimerRef = useRef<Map<number, number>>(new Map());
+  const receiverNackCountRef = useRef<Map<string, number>>(new Map());
   const receiverStartTimeRef = useRef<number | null>(null);
   const receiverLastUiTickRef = useRef<number>(0);
   const receiverRoomCodeRef = useRef<string | null>(null);
@@ -346,6 +355,8 @@ export default function App() {
   const receiverDecryptQueueRef = useRef<Promise<void>>(Promise.resolve());
   const receiverPreKeyFramesRef = useRef<Uint8Array[]>([]);
   const receiverPendingFilesRef = useRef<Set<number>>(new Set());
+  const androidBgActiveRef = useRef(false);
+  const androidBgLastTickRef = useRef(0);
   const processIncomingBinaryFrameRef = useRef<(frame: Uint8Array) => void>(() => {});
   const handleAddFilesRef = useRef<(items: QueuedFile[], autoSendNow?: boolean) => Promise<void>>(
     async () => {}
@@ -457,6 +468,46 @@ export default function App() {
     };
   }, [senderStatus, receiverStatus]);
 
+  // Keep Android foreground data-sync service alive during active sends/receives
+  useEffect(() => {
+    const sending = senderStatus === 'transferring';
+    const receiving = receiverStatus === 'receiving';
+    const active = sending || receiving;
+
+    if (active && !androidBgActiveRef.current) {
+      androidBgActiveRef.current = true;
+      androidBgLastTickRef.current = Date.now();
+      notifyAndroidTransferActive(
+        true,
+        sending ? 'SharePro: Sending files' : 'SharePro: Receiving files',
+        'Keeping encrypted transfer active...',
+        -1
+      );
+    } else if (!active && androidBgActiveRef.current) {
+      androidBgActiveRef.current = false;
+      notifyAndroidTransferActive(false);
+    }
+  }, [senderStatus, receiverStatus]);
+
+  useEffect(() => {
+    if (!androidBgActiveRef.current) return;
+    const sending = senderStatus === 'transferring';
+    const metrics = sending ? senderMetrics : receiverMetrics;
+    if (metrics.totalBytes <= 0) return;
+    const now = Date.now();
+    if (now - androidBgLastTickRef.current < 1000 && metrics.bytesTransferred < metrics.totalBytes) {
+      return;
+    }
+    androidBgLastTickRef.current = now;
+    const pct = Math.min(100, Math.round((metrics.bytesTransferred / metrics.totalBytes) * 100));
+    notifyAndroidTransferActive(
+      true,
+      sending ? `Sending encrypted files (${pct}%)` : `Receiving encrypted files (${pct}%)`,
+      `${formatBytes(metrics.bytesTransferred)} / ${formatBytes(metrics.totalBytes)}`,
+      pct
+    );
+  }, [senderStatus, senderMetrics, receiverMetrics]);
+
   // Global drag-and-drop & paste support
   useEffect(() => {
     let dragDepth = 0;
@@ -552,6 +603,8 @@ export default function App() {
     senderPausedRef.current = false;
     senderSendingRef.current = false;
     pendingStartPeerIdRef.current = null;
+    senderFrameCacheRef.current.clear();
+    senderFrameCacheBytesRef.current = 0;
     senderPeerLinksRef.current.forEach((link) => link.close());
     senderPeerLinksRef.current.clear();
     if (senderSocketRef.current) {
@@ -575,6 +628,11 @@ export default function App() {
       receiverSocketRef.current.close();
       receiverSocketRef.current = null;
     }
+    receiverGapTimerRef.current.forEach((timerId) => window.clearTimeout(timerId));
+    receiverGapTimerRef.current.clear();
+    receiverNackCountRef.current.clear();
+    receiverHashersRef.current.clear();
+    receiverExpectedShaRef.current.clear();
     receiverDiskWritersRef.current.forEach((w) => {
       w.abort().catch(() => {});
     });
@@ -1083,12 +1141,16 @@ export default function App() {
       if (activeMode === 'disconnected') return;
 
       let lastUiTick = 0;
+      senderFrameCacheRef.current.clear();
+      senderFrameCacheBytesRef.current = 0;
+      const MAX_FRAME_CACHE_COUNT = 64;
+      const MAX_FRAME_CACHE_BYTES = 16 * 1024 * 1024;
 
       for (let i = 0; i < files.length; i++) {
         fileStatuses[i].status = 'active';
         emitMetrics();
 
-        await streamEncryptedFile({
+        const { sha256 } = await streamEncryptedFile({
           file: files[i].file,
           fileIndex: i,
           key,
@@ -1096,6 +1158,23 @@ export default function App() {
           turboEnabled: turboModeEnabledRef.current,
           shouldPause: () => senderPausedRef.current,
           shouldCancel: () => senderCancelRef.current,
+          onEncryptedFrame: (chunkIndex, frame) => {
+            const cacheKey = `${i}:${chunkIndex}`;
+            const prev = senderFrameCacheRef.current.get(cacheKey);
+            if (prev) senderFrameCacheBytesRef.current -= prev.byteLength;
+            senderFrameCacheRef.current.set(cacheKey, frame);
+            senderFrameCacheBytesRef.current += frame.byteLength;
+            while (
+              senderFrameCacheRef.current.size > MAX_FRAME_CACHE_COUNT ||
+              senderFrameCacheBytesRef.current > MAX_FRAME_CACHE_BYTES
+            ) {
+              const oldestKey = senderFrameCacheRef.current.keys().next().value;
+              if (oldestKey === undefined) break;
+              const oldestFrame = senderFrameCacheRef.current.get(oldestKey);
+              if (oldestFrame) senderFrameCacheBytesRef.current -= oldestFrame.byteLength;
+              senderFrameCacheRef.current.delete(oldestKey);
+            }
+          },
           onProgress: (bytesSentForFile) => {
             sentPerFile[i] = bytesSentForFile;
             const now = Date.now();
@@ -1111,7 +1190,7 @@ export default function App() {
         socket.sendJson({
           type: 'control',
           targetId: targetPeerId,
-          payload: { kind: 'file:done', fileIndex: i },
+          payload: { kind: 'file:done', fileIndex: i, sha256 },
         });
         emitMetrics();
       }
@@ -1596,6 +1675,18 @@ export default function App() {
               } else {
                 void sendFilesToPeer(msg.fromId);
               }
+            } else if (
+              payload.kind === 'chunk:nack' &&
+              typeof payload.fileIndex === 'number' &&
+              typeof payload.chunkIndex === 'number'
+            ) {
+              const cached = senderFrameCacheRef.current.get(
+                `${payload.fileIndex}:${payload.chunkIndex}`
+              );
+              const link = senderPeerLinksRef.current.get(msg.fromId);
+              if (cached && link) {
+                void link.sendEncryptedFrame(cached).catch(() => {});
+              }
             }
             return;
           }
@@ -1703,10 +1794,22 @@ export default function App() {
     setSentViaOfflineInbox(false);
   }, [cleanupSender]);
 
-  const finalizeReceivedFile = useCallback(async (fileIndex: number) => {
+  const finalizeReceivedFile = useCallback(async (fileIndex: number, expectedSha256?: string) => {
     const manifest = receiverManifestRef.current;
     const meta = manifest?.files.find((f) => f.index === fileIndex);
     if (!meta) return;
+
+    const existingGapTimer = receiverGapTimerRef.current.get(fileIndex);
+    if (existingGapTimer !== undefined) {
+      window.clearTimeout(existingGapTimer);
+      receiverGapTimerRef.current.delete(fileIndex);
+    }
+
+    let hasher = receiverHashersRef.current.get(fileIndex);
+    if (!hasher) {
+      hasher = new StreamingSha256();
+      receiverHashersRef.current.set(fileIndex, hasher);
+    }
 
     // Drain any remaining buffered chunks in sequence order before closing writers
     const pendingMap = receiverOutOfOrderRef.current.get(fileIndex);
@@ -1717,6 +1820,7 @@ export default function App() {
       for (const k of sortedKeys) {
         const chunk = pendingMap.get(k);
         if (!chunk) continue;
+        hasher.update(chunk);
         if (diskW) {
           await diskW.write(chunk);
         } else if (opfsW) {
@@ -1742,6 +1846,35 @@ export default function App() {
     receiverOutOfOrderRef.current.delete(fileIndex);
     receiverNextChunkRef.current.delete(fileIndex);
 
+    const computedSha = hasher.digestHex();
+    receiverHashersRef.current.delete(fileIndex);
+    const effectiveExpected = expectedSha256 ?? receiverExpectedShaRef.current.get(fileIndex);
+    receiverExpectedShaRef.current.delete(fileIndex);
+
+    const hasValidExpected =
+      typeof effectiveExpected === 'string' && /^[0-9a-f]{64}$/i.test(effectiveExpected);
+    if (hasValidExpected && computedSha.toLowerCase() !== effectiveExpected.toLowerCase()) {
+      const badDisk = receiverDiskWritersRef.current.get(fileIndex);
+      if (badDisk) {
+        receiverDiskWritersRef.current.delete(fileIndex);
+        await badDisk.abort().catch(() => {});
+      }
+      const badOpfs = receiverOpfsWritersRef.current.get(fileIndex);
+      if (badOpfs) {
+        receiverOpfsWritersRef.current.delete(fileIndex);
+        await badOpfs.abort().catch(() => {});
+      }
+      receiverCoalescedRef.current.delete(fileIndex);
+      receiverChunksRef.current.delete(fileIndex);
+      throw new Error(
+        `SHA256_MISMATCH: Integrity check failed for "${sanitizeFilename(meta.name)}". The corrupted temporary file was discarded.`
+      );
+    }
+
+    const isVerified = hasValidExpected
+      ? computedSha.toLowerCase() === effectiveExpected.toLowerCase()
+      : Boolean(computedSha);
+
     const writer = receiverDiskWritersRef.current.get(fileIndex);
     if (writer) {
       try {
@@ -1752,7 +1885,15 @@ export default function App() {
       receiverDiskWritersRef.current.delete(fileIndex);
       setReceivedBlobs((prev) => [
         ...prev.filter((item) => item.fileIndex !== fileIndex),
-        { fileIndex, name: meta.name, size: meta.size, type: meta.type, savedToDisk: true },
+        {
+          fileIndex,
+          name: meta.name,
+          size: meta.size,
+          type: meta.type,
+          savedToDisk: true,
+          sha256: computedSha,
+          verified: isVerified,
+        },
       ]);
       return;
     }
@@ -1765,7 +1906,15 @@ export default function App() {
         triggerBrowserDownload(diskFile, meta.name);
         setReceivedBlobs((prev) => [
           ...prev.filter((item) => item.fileIndex !== fileIndex),
-          { fileIndex, name: meta.name, size: meta.size, type: meta.type, blob: diskFile },
+          {
+            fileIndex,
+            name: meta.name,
+            size: meta.size,
+            type: meta.type,
+            blob: diskFile,
+            sha256: computedSha,
+            verified: isVerified,
+          },
         ]);
         window.setTimeout(() => {
           void opfsWriter.cleanup();
@@ -1787,7 +1936,15 @@ export default function App() {
       triggerBrowserDownload(blob, meta.name);
       setReceivedBlobs((prev) => [
         ...prev.filter((item) => item.fileIndex !== fileIndex),
-        { fileIndex, name: meta.name, size: meta.size, type: meta.type, blob },
+        {
+          fileIndex,
+          name: meta.name,
+          size: meta.size,
+          type: meta.type,
+          blob,
+          sha256: computedSha,
+          verified: isVerified,
+        },
       ]);
       return;
     }
@@ -1805,7 +1962,15 @@ export default function App() {
     triggerBrowserDownload(blob, meta.name);
     setReceivedBlobs((prev) => [
       ...prev.filter((item) => item.fileIndex !== fileIndex),
-      { fileIndex, name: meta.name, size: meta.size, type: meta.type, blob },
+      {
+        fileIndex,
+        name: meta.name,
+        size: meta.size,
+        type: meta.type,
+        blob,
+        sha256: computedSha,
+        verified: isVerified,
+      },
     ]);
   }, []);
 
@@ -1933,6 +2098,25 @@ export default function App() {
                   }
                 },
                 onBinaryFrame: (frame) => {
+                  const sendChunkNack = (targetFileIndex: number, targetChunkIndex: number): boolean => {
+                    const nackKey = `${targetFileIndex}:${targetChunkIndex}`;
+                    const count = receiverNackCountRef.current.get(nackKey) ?? 0;
+                    if (count >= 5) return false;
+                    const senderId = receiverSenderIdRef.current;
+                    if (!senderId) return false;
+                    receiverNackCountRef.current.set(nackKey, count + 1);
+                    socket.sendJson({
+                      type: 'control',
+                      targetId: senderId,
+                      payload: {
+                        kind: 'chunk:nack',
+                        fileIndex: targetFileIndex,
+                        chunkIndex: targetChunkIndex,
+                      },
+                    });
+                    return true;
+                  };
+
                   const processFrame = (incoming: Uint8Array) => {
                     const activeKey = receiverKeyRef.current;
                     if (!activeKey) {
@@ -1947,95 +2131,139 @@ export default function App() {
                         try {
                           decoded = await decryptChunkFrame(activeKey, incoming);
                         } catch {
+                          if (incoming.byteLength >= 8) {
+                            const hdr = new DataView(incoming.buffer, incoming.byteOffset, 8);
+                            const errFileIdx = hdr.getUint32(0, false);
+                            const errChunkIdx = hdr.getUint32(4, false);
+                            if (sendChunkNack(errFileIdx, errChunkIdx)) {
+                              return;
+                            }
+                          }
                           throw new Error('CRYPTO_ERROR');
                         }
-                      const { fileIndex, chunkIndex, plaintext } = decoded;
-                      let expected = receiverNextChunkRef.current.get(fileIndex) ?? 0;
-                      if (chunkIndex < expected) return;
+                        const { fileIndex, chunkIndex, plaintext } = decoded;
+                        let expected = receiverNextChunkRef.current.get(fileIndex) ?? 0;
+                        if (chunkIndex < expected) return;
 
-                      let pendingMap = receiverOutOfOrderRef.current.get(fileIndex);
-                      if (!pendingMap) {
-                        pendingMap = new Map<number, Uint8Array>();
-                        receiverOutOfOrderRef.current.set(fileIndex, pendingMap);
-                      }
-                      pendingMap.set(chunkIndex, plaintext);
-
-                      const writer = receiverDiskWritersRef.current.get(fileIndex);
-                      const opfsWriter = receiverOpfsWritersRef.current.get(fileIndex);
-                      let bytesAdded = 0;
-
-                      while (pendingMap.has(expected)) {
-                        const orderedChunk = pendingMap.get(expected)!;
-                        pendingMap.delete(expected);
-                        expected += 1;
-
-                        if (writer) {
-                          await writer.write(orderedChunk);
-                        } else if (opfsWriter) {
-                          await opfsWriter.write(orderedChunk);
-                        } else {
-                          let entry = receiverCoalescedRef.current.get(fileIndex);
-                          if (!entry) {
-                            entry = { parts: [], bytes: 0, blobs: [] };
-                            receiverCoalescedRef.current.set(fileIndex, entry);
-                          }
-                          const partView =
-                            orderedChunk.byteOffset === 0 &&
-                            orderedChunk.byteLength === orderedChunk.buffer.byteLength &&
-                            orderedChunk.buffer instanceof ArrayBuffer
-                              ? (orderedChunk as Uint8Array<ArrayBuffer>)
-                              : new Uint8Array(orderedChunk);
-                          entry.parts.push(partView);
-                          entry.bytes += orderedChunk.byteLength;
-                          if (entry.bytes >= 8 * 1024 * 1024) {
-                            entry.blobs.push(new Blob(entry.parts));
-                            entry.parts = [];
-                            entry.bytes = 0;
-                          }
+                        let pendingMap = receiverOutOfOrderRef.current.get(fileIndex);
+                        if (!pendingMap) {
+                          pendingMap = new Map<number, Uint8Array>();
+                          receiverOutOfOrderRef.current.set(fileIndex, pendingMap);
                         }
-                        bytesAdded += orderedChunk.byteLength;
-                      }
+                        pendingMap.set(chunkIndex, plaintext);
 
-                      receiverNextChunkRef.current.set(fileIndex, expected);
-                      if (bytesAdded === 0) return;
+                        let hasher = receiverHashersRef.current.get(fileIndex);
+                        if (!hasher) {
+                          hasher = new StreamingSha256();
+                          receiverHashersRef.current.set(fileIndex, hasher);
+                        }
 
-                      const prevBytes = receiverBytesByFileRef.current.get(fileIndex) || 0;
-                      const nextBytes = prevBytes + bytesAdded;
-                      receiverBytesByFileRef.current.set(fileIndex, nextBytes);
+                        const writer = receiverDiskWritersRef.current.get(fileIndex);
+                        const opfsWriter = receiverOpfsWritersRef.current.get(fileIndex);
+                        let bytesAdded = 0;
 
-                      const meta = receiverManifestRef.current?.files.find((f) => f.index === fileIndex);
-                      const isFinished = Boolean(
-                        meta && receiverPendingFilesRef.current.has(fileIndex) && nextBytes >= meta.size
-                      );
+                        while (pendingMap.has(expected)) {
+                          const orderedChunk = pendingMap.get(expected)!;
+                          pendingMap.delete(expected);
+                          expected += 1;
+                          hasher.update(orderedChunk);
 
-                      const nowTick = Date.now();
-                      if (isFinished || nowTick - receiverLastUiTickRef.current >= 80) {
-                        receiverLastUiTickRef.current = nowTick;
-                        updateReceiverMetrics();
-                      }
+                          if (writer) {
+                            await writer.write(orderedChunk);
+                          } else if (opfsWriter) {
+                            await opfsWriter.write(orderedChunk);
+                          } else {
+                            let entry = receiverCoalescedRef.current.get(fileIndex);
+                            if (!entry) {
+                              entry = { parts: [], bytes: 0, blobs: [] };
+                              receiverCoalescedRef.current.set(fileIndex, entry);
+                            }
+                            const partView =
+                              orderedChunk.byteOffset === 0 &&
+                              orderedChunk.byteLength === orderedChunk.buffer.byteLength &&
+                              orderedChunk.buffer instanceof ArrayBuffer
+                                ? (orderedChunk as Uint8Array<ArrayBuffer>)
+                                : new Uint8Array(orderedChunk);
+                            entry.parts.push(partView);
+                            entry.bytes += orderedChunk.byteLength;
+                            if (entry.bytes >= 8 * 1024 * 1024) {
+                              entry.blobs.push(new Blob(entry.parts));
+                              entry.parts = [];
+                              entry.bytes = 0;
+                            }
+                          }
+                          bytesAdded += orderedChunk.byteLength;
+                        }
 
-                      if (isFinished && meta) {
-                        receiverPendingFilesRef.current.delete(fileIndex);
-                        await finalizeReceivedFile(fileIndex);
-                        updateReceiverMetrics();
-                      }
-                    })
-                    .catch((err) => {
-                      if (err instanceof Error && err.message === 'CRYPTO_ERROR') {
-                        setReceiverError('Integrity check failed while decrypting an incoming chunk.');
-                      } else if (err instanceof Error && err.name === 'QuotaExceededError') {
-                        setReceiverError(
-                          'Not enough browser storage space to save this large file.'
+                        receiverNextChunkRef.current.set(fileIndex, expected);
+
+                        const prevGapTimer = receiverGapTimerRef.current.get(fileIndex);
+                        if (pendingMap.size === 0) {
+                          if (prevGapTimer !== undefined) {
+                            window.clearTimeout(prevGapTimer);
+                            receiverGapTimerRef.current.delete(fileIndex);
+                          }
+                        } else if (prevGapTimer === undefined) {
+                          const missingIdx = expected;
+                          const timerId = window.setTimeout(() => {
+                            receiverGapTimerRef.current.delete(fileIndex);
+                            const currentExpected = receiverNextChunkRef.current.get(fileIndex) ?? 0;
+                            const currentPending = receiverOutOfOrderRef.current.get(fileIndex);
+                            if (
+                              currentPending &&
+                              currentPending.size > 0 &&
+                              currentExpected === missingIdx
+                            ) {
+                              sendChunkNack(fileIndex, missingIdx);
+                            }
+                          }, 2500);
+                          receiverGapTimerRef.current.set(fileIndex, timerId);
+                        }
+
+                        if (bytesAdded === 0) return;
+
+                        const prevBytes = receiverBytesByFileRef.current.get(fileIndex) || 0;
+                        const nextBytes = prevBytes + bytesAdded;
+                        receiverBytesByFileRef.current.set(fileIndex, nextBytes);
+
+                        const meta = receiverManifestRef.current?.files.find((f) => f.index === fileIndex);
+                        const isFinished = Boolean(
+                          meta && receiverPendingFilesRef.current.has(fileIndex) && nextBytes >= meta.size
                         );
-                      } else {
-                        setReceiverError(
-                          err instanceof Error && err.message
-                            ? `Could not write file data: ${err.message}`
-                            : 'Could not save incoming file data on this device.'
-                        );
-                      }
-                      setReceiverStatus('error');
-                    });
+
+                        const nowTick = Date.now();
+                        if (isFinished || nowTick - receiverLastUiTickRef.current >= 80) {
+                          receiverLastUiTickRef.current = nowTick;
+                          updateReceiverMetrics();
+                        }
+
+                        if (isFinished && meta) {
+                          receiverPendingFilesRef.current.delete(fileIndex);
+                          await finalizeReceivedFile(
+                            fileIndex,
+                            receiverExpectedShaRef.current.get(fileIndex)
+                          );
+                          updateReceiverMetrics();
+                        }
+                      })
+                      .catch((err) => {
+                        if (err instanceof Error && err.message.startsWith('SHA256_MISMATCH:')) {
+                          setReceiverError(err.message.replace(/^SHA256_MISMATCH:\s*/, ''));
+                        } else if (err instanceof Error && err.message === 'CRYPTO_ERROR') {
+                          setReceiverError('Integrity check failed while decrypting an incoming chunk.');
+                        } else if (err instanceof Error && err.name === 'QuotaExceededError') {
+                          setReceiverError(
+                            'Not enough browser storage space to save this large file.'
+                          );
+                        } else {
+                          setReceiverError(
+                            err instanceof Error && err.message
+                              ? `Could not write file data: ${err.message}`
+                              : 'Could not save incoming file data on this device.'
+                          );
+                        }
+                        setReceiverStatus('error');
+                      });
                   };
                   processIncomingBinaryFrameRef.current = processFrame;
                   processFrame(frame);
@@ -2078,6 +2306,11 @@ export default function App() {
               const senderId = receiverSenderIdRef.current;
               const activeManifest = receiverManifestRef.current;
               if (!senderId || !activeManifest || receiverStreamDiskRef.current) return;
+              receiverGapTimerRef.current.forEach((timerId) => window.clearTimeout(timerId));
+              receiverGapTimerRef.current.clear();
+              receiverNackCountRef.current.clear();
+              receiverHashersRef.current.clear();
+              receiverExpectedShaRef.current.clear();
               receiverChunksRef.current.clear();
               receiverNextChunkRef.current.clear();
               receiverOutOfOrderRef.current.clear();
@@ -2088,11 +2321,22 @@ export default function App() {
               receiverLastUiTickRef.current = 0;
               receiverHistoryLoggedRef.current = false;
 
+              for (const f of activeManifest.files) {
+                const androidWriter = openAndroidDiskWriter(
+                  sanitizeFilename(f.name),
+                  f.type || 'application/octet-stream'
+                );
+                if (androidWriter) {
+                  receiverDiskWritersRef.current.set(f.index, androidWriter);
+                }
+              }
+
               const availableBytes = await getAvailableStorageBytes();
               const canUseOpfs =
                 availableBytes === null || availableBytes > activeManifest.totalBytes * 1.05;
               if (canUseOpfs) {
                 for (const f of activeManifest.files) {
+                  if (receiverDiskWritersRef.current.has(f.index)) continue;
                   const opfsWriter = await openOpfsWriter(sanitizeFilename(f.name));
                   if (opfsWriter) {
                     receiverOpfsWritersRef.current.set(f.index, opfsWriter);
@@ -2163,52 +2407,81 @@ export default function App() {
 
             if (payload.kind === 'file:done' && typeof payload.fileIndex === 'number') {
               const targetIdx = payload.fileIndex;
-              receiverDecryptQueueRef.current = receiverDecryptQueueRef.current.then(async () => {
-                const meta = receiverManifestRef.current?.files.find((f) => f.index === targetIdx);
-                const got = receiverBytesByFileRef.current.get(targetIdx) || 0;
-                if (meta && got < meta.size) {
-                  receiverPendingFilesRef.current.add(targetIdx);
-                  return;
-                }
-                await finalizeReceivedFile(targetIdx);
-                updateReceiverMetrics();
-              });
+              const expectedSha =
+                typeof payload.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(payload.sha256)
+                  ? payload.sha256.toLowerCase()
+                  : undefined;
+              if (expectedSha) {
+                receiverExpectedShaRef.current.set(targetIdx, expectedSha);
+              }
+              receiverDecryptQueueRef.current = receiverDecryptQueueRef.current
+                .then(async () => {
+                  const meta = receiverManifestRef.current?.files.find((f) => f.index === targetIdx);
+                  const got = receiverBytesByFileRef.current.get(targetIdx) || 0;
+                  if (meta && got < meta.size) {
+                    receiverPendingFilesRef.current.add(targetIdx);
+                    return;
+                  }
+                  await finalizeReceivedFile(targetIdx, expectedSha);
+                  updateReceiverMetrics();
+                })
+                .catch((err) => {
+                  setReceiverError(
+                    err instanceof Error
+                      ? err.message.replace(/^SHA256_MISMATCH:\s*/, '')
+                      : 'Integrity verification failed.'
+                  );
+                  setReceiverStatus('error');
+                });
               return;
             }
 
             if (payload.kind === 'transfer:complete') {
-              receiverDecryptQueueRef.current = receiverDecryptQueueRef.current.then(async () => {
-                const manifest = receiverManifestRef.current;
-                if (manifest) {
-                  for (const pendingIdx of Array.from(receiverPendingFilesRef.current)) {
-                    receiverPendingFilesRef.current.delete(pendingIdx);
-                    await finalizeReceivedFile(pendingIdx);
+              receiverDecryptQueueRef.current = receiverDecryptQueueRef.current
+                .then(async () => {
+                  const manifest = receiverManifestRef.current;
+                  if (manifest) {
+                    for (const pendingIdx of Array.from(receiverPendingFilesRef.current)) {
+                      receiverPendingFilesRef.current.delete(pendingIdx);
+                      await finalizeReceivedFile(
+                        pendingIdx,
+                        receiverExpectedShaRef.current.get(pendingIdx)
+                      );
+                    }
                   }
-                }
-                updateReceiverMetrics();
-                setReceiverStatus('completed');
+                  if (receiverStatusRef.current === 'error') return;
+                  updateReceiverMetrics();
+                  setReceiverStatus('completed');
 
-                if (manifest && !receiverHistoryLoggedRef.current) {
-                  receiverHistoryLoggedRef.current = true;
-                  const startedAt = receiverStartTimeRef.current ?? Date.now();
-                  const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
-                  setHistory(
-                    appendTransferHistory({
-                      id: crypto.randomUUID(),
-                      direction: 'received',
-                      roomCode: receiverRoomCodeRef.current || '',
-                      fileNames: manifest.files.map((f) => f.name),
-                      fileCount: manifest.files.length,
-                      totalBytes: manifest.totalBytes,
-                      transport: receiverTransportRef.current === 'p2p' ? 'p2p' : 'relay',
-                      passphraseProtected: manifest.passphraseProtected,
-                      fingerprint: manifest.fingerprint,
-                      avgSpeedBytesPerSec: manifest.totalBytes / elapsedSec,
-                      timestamp: Date.now(),
-                    })
+                  if (manifest && !receiverHistoryLoggedRef.current) {
+                    receiverHistoryLoggedRef.current = true;
+                    const startedAt = receiverStartTimeRef.current ?? Date.now();
+                    const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
+                    setHistory(
+                      appendTransferHistory({
+                        id: crypto.randomUUID(),
+                        direction: 'received',
+                        roomCode: receiverRoomCodeRef.current || '',
+                        fileNames: manifest.files.map((f) => f.name),
+                        fileCount: manifest.files.length,
+                        totalBytes: manifest.totalBytes,
+                        transport: receiverTransportRef.current === 'p2p' ? 'p2p' : 'relay',
+                        passphraseProtected: manifest.passphraseProtected,
+                        fingerprint: manifest.fingerprint,
+                        avgSpeedBytesPerSec: manifest.totalBytes / elapsedSec,
+                        timestamp: Date.now(),
+                      })
+                    );
+                  }
+                })
+                .catch((err) => {
+                  setReceiverError(
+                    err instanceof Error
+                      ? err.message.replace(/^SHA256_MISMATCH:\s*/, '')
+                      : 'Integrity verification failed.'
                   );
-                }
-              });
+                  setReceiverStatus('error');
+                });
               return;
             }
           }
@@ -2330,6 +2603,11 @@ export default function App() {
     const senderId = receiverSenderIdRef.current;
     if (!manifest || !socket || !senderId) return;
 
+    receiverGapTimerRef.current.forEach((timerId) => window.clearTimeout(timerId));
+    receiverGapTimerRef.current.clear();
+    receiverNackCountRef.current.clear();
+    receiverHashersRef.current.clear();
+    receiverExpectedShaRef.current.clear();
     receiverChunksRef.current.clear();
     receiverNextChunkRef.current.clear();
     receiverOutOfOrderRef.current.clear();
@@ -2340,7 +2618,21 @@ export default function App() {
     receiverLastUiTickRef.current = 0;
     receiverHistoryLoggedRef.current = false;
 
-    if (receiverStreamDiskRef.current && manifest.files.length === 1) {
+    for (const f of manifest.files) {
+      const androidWriter = openAndroidDiskWriter(
+        sanitizeFilename(f.name),
+        f.type || 'application/octet-stream'
+      );
+      if (androidWriter) {
+        receiverDiskWritersRef.current.set(f.index, androidWriter);
+      }
+    }
+
+    if (
+      receiverStreamDiskRef.current &&
+      manifest.files.length === 1 &&
+      !receiverDiskWritersRef.current.has(manifest.files[0].index)
+    ) {
       const writer = await openDiskWriter(sanitizeFilename(manifest.files[0].name));
       if (writer) {
         receiverDiskWritersRef.current.set(manifest.files[0].index, writer);

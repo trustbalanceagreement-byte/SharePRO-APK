@@ -36,26 +36,42 @@ export interface ShareWsClientOptions {
 }
 
 const MAX_PENDING_MESSAGES = 200;
-const HEARTBEAT_INTERVAL_MS = 20_000;
-const PONG_TIMEOUT_MS = 10_000;
-const MAX_BACKOFF_MS = 15_000;
-const BASE_BACKOFF_MS = 500;
+const HEARTBEAT_INTERVAL_MS = 10_000;
+const PONG_TIMEOUT_MS = 5_000;
+const MAX_BACKOFF_MS = 6_000;
+const BASE_BACKOFF_MS = 400;
+
+function normalizeToWsUrl(rawUrl: string, appendWsPath: boolean): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'http:') parsed.protocol = 'ws:';
+    if (parsed.protocol === 'https:') parsed.protocol = 'wss:';
+    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') return null;
+    if (appendWsPath && (parsed.pathname === '/' || parsed.pathname === '')) {
+      parsed.pathname = '/ws';
+      parsed.search = '';
+      parsed.hash = '';
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
 
 export function resolveSignalingWsUrl(): string | null {
   if (typeof window === 'undefined') return null;
-  const envUrl = (import.meta.env.VITE_SIGNALING_WS_URL as string | undefined)?.trim();
-  if (envUrl) {
-    try {
-      const parsed = new URL(envUrl);
-      if (parsed.protocol === 'http:') parsed.protocol = 'ws:';
-      if (parsed.protocol === 'https:') parsed.protocol = 'wss:';
-      if (parsed.protocol === 'ws:' || parsed.protocol === 'wss:') {
-        return parsed.toString();
-      }
-    } catch {
-      return null;
-    }
+
+  const explicitWsUrl = (import.meta.env.VITE_SIGNALING_WS_URL as string | undefined)?.trim();
+  if (explicitWsUrl) {
+    return normalizeToWsUrl(explicitWsUrl, false);
   }
+
+  // Match Desktop/EXE builds that already configure VITE_PUBLIC_URL for the web app origin
+  const publicUrl = (import.meta.env.VITE_PUBLIC_URL as string | undefined)?.trim();
+  if (publicUrl) {
+    return normalizeToWsUrl(publicUrl, true);
+  }
+
   const { protocol, hostname, host } = window.location;
   // Android WebView serves local bundled assets from appassets.androidplatform.net (no WS backend there)
   if (

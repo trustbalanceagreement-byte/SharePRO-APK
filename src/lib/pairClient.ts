@@ -229,12 +229,17 @@ export class PairRoomClient {
         const remote = peers.filter((p) => p.id !== myWsId);
         this.wsRemotePeerIds = new Set(remote.map((p) => p.id));
         const count = this.onlinePeerCount;
-        if (count > 0 && this.liveRemotePeerIds.size === 0 && remote.length > 0) {
+        if (count > 0 && remote.length > 0) {
           this.opts.onPresenceChange(
             'online',
-            { id: this.opts.expectedRemoteDeviceId || remote[0].id, label: sanitizeLabel(remote[0].label) },
+            {
+              id: this.opts.expectedRemoteDeviceId || this.lastRemotePeerId || remote[0].id,
+              label: sanitizeLabel(remote[0].label),
+            },
             count
           );
+        } else if (count === 0) {
+          this.opts.onPresenceChange('offline', undefined, 0);
         }
       },
       onClipboardBroadcast: (item) => {
@@ -295,7 +300,7 @@ export class PairRoomClient {
 
   private scheduleListenerRetry(): void {
     if (this.closed || this.listenerRetryTimer !== null) return;
-    const delayMs = Math.min(12_000, 1_500 * Math.pow(1.6, this.listenerRetryAttempt));
+    const delayMs = Math.min(8_000, 1_000 * Math.pow(1.6, this.listenerRetryAttempt));
     this.listenerRetryAttempt = Math.min(this.listenerRetryAttempt + 1, 6);
     this.listenerRetryTimer = window.setTimeout(() => {
       this.listenerRetryTimer = null;
@@ -307,7 +312,7 @@ export class PairRoomClient {
 
   private scheduleReconnect(): void {
     if (this.closed || this.retryTimer !== null) return;
-    const delayMs = Math.min(15_000, 1_500 * Math.pow(1.5, this.retryAttempt));
+    const delayMs = Math.min(8_000, 1_000 * Math.pow(1.5, this.retryAttempt));
     this.retryAttempt = Math.min(this.retryAttempt + 1, 6);
     this.retryTimer = window.setTimeout(() => {
       this.retryTimer = null;

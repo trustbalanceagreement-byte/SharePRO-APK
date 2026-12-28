@@ -23,6 +23,9 @@ jobs:
           node-version: "22"
 
       - name: Build web app assets for Android WebView
+        env:
+          VITE_SIGNALING_WS_URL: ${{ vars.VITE_SIGNALING_WS_URL || secrets.VITE_SIGNALING_WS_URL || '' }}
+          VITE_PUBLIC_URL: ${{ vars.VITE_PUBLIC_URL || secrets.VITE_PUBLIC_URL || '' }}
         run: |
           npm install --legacy-peer-deps --no-audit --no-fund
           npm run build

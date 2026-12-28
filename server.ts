@@ -25,9 +25,9 @@ const MAX_HTTP_EVENT_QUEUE = 400;
 const MAX_HTTP_BINARY_QUEUE_BYTES = 24 * 1024 * 1024;
 const MAX_RECONNECT_BINARY_QUEUE_BYTES = 16 * 1024 * 1024;
 const MAX_CLIPBOARD_HISTORY = 50;
-const PEER_RECONNECT_GRACE_MS = 20 * 1000;
+const PEER_RECONNECT_GRACE_MS = 25 * 1000;
 const ROOM_IDLE_TTL_MS = 30 * 60 * 1000;
-const HEARTBEAT_INTERVAL_MS = 15 * 1000;
+const HEARTBEAT_INTERVAL_MS = 12 * 1000;
 const HTTP_PEER_STALE_MS = 90 * 1000;
 const CLIENT_ID_REGEX = /^[A-Za-z0-9_-]{6,40}$/;
 
@@ -756,9 +756,25 @@ async function startServer(): Promise<void> {
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({
-    server,
-    path: '/ws',
+    noServer: true,
     maxPayload: MAX_BINARY_FRAME_BYTES,
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    let pathname = '/';
+    try {
+      pathname = new URL(req.url || '/', 'http://localhost').pathname;
+    } catch {
+      socket.destroy();
+      return;
+    }
+    if (pathname === '/ws') {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    } else if (pathname !== '/__vite_hmr') {
+      socket.destroy();
+    }
   });
 
   wss.on('connection', (socket) => {
@@ -1132,10 +1148,41 @@ async function startServer(): Promise<void> {
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
+    const enableHmr = process.env.ENABLE_HMR === 'true' && process.env.DISABLE_HMR !== 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: enableHmr ? { server, path: '/__vite_hmr' } : false,
+        ws: enableHmr ? undefined : false,
+      },
       appType: 'spa',
     });
+
+    if (!enableHmr) {
+      // Vite 8 still injects /@vite/client with hmrPort=24678 when hmr/ws are false,
+      // causing "[vite] failed to connect to websocket" unhandled rejections in cloud previews.
+      // Preserve all Vite client exports (updateStyle, removeStyle, createHotContext, etc.)
+      // while skipping only the dead HMR WebSocket connect call.
+      app.get('/@vite/client', async (_req, res, next) => {
+        try {
+          const transformed = await vite.transformRequest('/@vite/client');
+          if (!transformed?.code) {
+            next();
+            return;
+          }
+          const patched = transformed.code.replace(
+            /transport\.connect\(createHMRHandler\(handleMessage\)\);?/g,
+            'void 0;'
+          );
+          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.send(patched);
+        } catch {
+          next();
+        }
+      });
+    }
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');

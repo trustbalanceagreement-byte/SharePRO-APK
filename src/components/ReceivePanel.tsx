@@ -35,6 +35,7 @@ import {
   normalizeRoomCode,
   sanitizeFilename,
 } from '../lib/format';
+import { formatShortSha256 } from '../lib/streamingSha256';
 import { supportsFileSystemSave } from '../lib/transferEngine';
 import { FileTypeIcon } from './FileTypeIcon';
 import { QrScannerModal } from './QrScannerModal';
@@ -503,8 +504,13 @@ export function ReceivePanel({
                           <p className="text-sm font-medium text-[#0F172A] truncate">
                             {sanitizeFilename(file.name)}
                           </p>
-                          <p className="font-mono text-xs tabular-nums text-[#4C5B6E]">
+                          <p className="font-mono text-xs tabular-nums text-[#4C5B6E] truncate">
                             {formatBytes(file.size)}
+                            {saved?.verified && saved?.sha256 && (
+                              <span className="ml-1.5 text-emerald-700">
+                                · SHA-256 {formatShortSha256(saved.sha256)}
+                              </span>
+                            )}
                           </p>
                         </div>
                       </div>

@@ -1,7 +1,14 @@
-interface ShareProAndroidBridge {
+export interface ShareProAndroidBridge {
   showNotification?: (title: string, body: string) => void;
   hasNotificationPermission?: () => boolean;
   requestNotificationPermission?: () => void;
+  startDownload?: (name: string, mime: string) => string;
+  writeChunk?: (id: string, base64Data: string) => boolean;
+  finishDownload?: (id: string) => void;
+  cancelDownload?: (id: string) => void;
+  startBackgroundTransfer?: (title: string, detail: string) => void;
+  updateBackgroundTransfer?: (title: string, detail: string, progressPercent: number) => void;
+  stopBackgroundTransfer?: () => void;
 }
 
 declare global {
@@ -12,6 +19,28 @@ declare global {
 
 export function isAndroidApp(): boolean {
   return typeof window !== 'undefined' && typeof window.ShareProAndroid?.showNotification === 'function';
+}
+
+export function notifyAndroidTransferActive(
+  active: boolean,
+  title = 'SharePro transfer in progress',
+  detail = 'Keeping encrypted transfer active...',
+  progressPercent = -1
+): void {
+  if (typeof window === 'undefined' || !window.ShareProAndroid) return;
+  try {
+    if (active) {
+      if (progressPercent >= 0) {
+        window.ShareProAndroid.updateBackgroundTransfer?.(title, detail, progressPercent);
+      } else {
+        window.ShareProAndroid.startBackgroundTransfer?.(title, detail);
+      }
+    } else {
+      window.ShareProAndroid.stopBackgroundTransfer?.();
+    }
+  } catch {
+    // Ignore bridge errors on older APKs
+  }
 }
 
 export async function requestTransferNotificationPermission(): Promise<void> {

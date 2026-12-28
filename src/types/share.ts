@@ -82,6 +82,8 @@ export interface ReceivedFileBlob {
   type: string;
   blob?: Blob;
   savedToDisk?: boolean;
+  sha256?: string;
+  verified?: boolean;
 }
 
 export interface HistoryEntry {
