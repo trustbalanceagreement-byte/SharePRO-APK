@@ -577,6 +577,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::webView.isInitialized) {
+            webView.onResume()
+            webView.evaluateJavascript(
+                "try{window.dispatchEvent(new Event('sharepro:resume'));}catch(e){}",
+                null
+            )
+        }
+    }
+
     override fun onDestroy() {
         for (id in activeDownloads.keys.toList()) {
             val item = activeDownloads.remove(id) ?: continue

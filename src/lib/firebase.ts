@@ -20,10 +20,18 @@ export const firebaseApp = getApps().length > 0 ? getApp() : initializeApp(fireb
 
 function createFirestoreInstance(): Firestore {
   try {
-    // Force HTTP long-polling so Firestore connects reliably without 10s WebChannel stalls
-    // inside preview iframes, reverse proxies, and restrictive mobile networks.
+    let insideIframe = false;
+    try {
+      insideIframe = typeof window !== 'undefined' && window.self !== window.top;
+    } catch {
+      insideIframe = true;
+    }
+    // Preview iframes require forced HTTP long-polling to avoid WebChannel stalls,
+    // while standalone Android APK / Desktop clients benefit from lower-latency auto-detection.
     return initializeFirestore(firebaseApp, {
-      experimentalForceLongPolling: true,
+      ...(insideIframe
+        ? { experimentalForceLongPolling: true }
+        : { experimentalAutoDetectLongPolling: true }),
       ignoreUndefinedProperties: true,
     });
   } catch {

@@ -133,6 +133,41 @@ function sanitizeLabel(raw: unknown, fallback: string): string {
  * - All manifests & file chunks are AES-256-GCM encrypted in the browser before touching Firestore.
  * - Uses single-field where() listeners so zero composite indexes are required.
  */
+function isRetryableFirestoreError(err: unknown): boolean {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const msg = err instanceof Error ? err.message.toLowerCase() : '';
+  if (
+    code === 'permission-denied' ||
+    code === 'invalid-argument' ||
+    code === 'failed-precondition' ||
+    msg.includes('missing or insufficient permissions')
+  ) {
+    return false;
+  }
+  return (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    code === 'aborted' ||
+    code === 'internal' ||
+    code === 'resource-exhausted' ||
+    msg.includes('network') ||
+    msg.includes('offline') ||
+    msg.includes('timed out')
+  );
+}
+
+function isMobileOrWebView(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /Android|iPhone|iPad|iPod|wv\)/i.test(ua);
+}
+
+const MAX_RETRANSMIT_CACHE = 64;
+const CHUNK_GAP_NACK_MS = 2500;
+
 export class ShareSocketClient {
   private messageHandlers = new Set<(msg: SignalingMessage) => void>();
   private binaryHandlers = new Set<(fromPeerId: string, payload: Uint8Array) => void>();
@@ -140,6 +175,7 @@ export class ShareSocketClient {
   private unsubscribers: Unsubscribe[] = [];
   private closedManually = false;
   private currentRoomCode: string | null = null;
+  private currentSenderId: string | null = null;
   private myRole: 'sender' | 'receiver' = 'sender';
   private knownPeerIds = new Map<string, PeerDocData>();
   private seenMessageIds = new Set<string>();
@@ -147,6 +183,11 @@ export class ShareSocketClient {
   private nextChunkSeqToSend = 0;
   private expectedChunkSeqByPeer = new Map<string, number>();
   private pendingChunksByPeer = new Map<string, Map<number, Uint8Array>>();
+  private gapTimers = new Map<string, number>();
+  private sentRelayFrames = new Map<number, { targetPeerId: string; payload: Uint8Array }>();
+  private listenerRetryTimer: number | null = null;
+  private listenerRetryAttempt = 0;
+  private cleanupResumeListeners: (() => void) | null = null;
   private sendChain: Promise<void> = Promise.resolve();
   public peerId: string | null = null;
   public isConnected = false;
@@ -189,7 +230,84 @@ export class ShareSocketClient {
     return this.peerId;
   }
 
-  private stopListeners(): void {
+  private clearGapTimers(): void {
+    this.gapTimers.forEach((timerId) => window.clearTimeout(timerId));
+    this.gapTimers.clear();
+  }
+
+  private clearGapTimer(fromId: string): void {
+    const timer = this.gapTimers.get(fromId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      this.gapTimers.delete(fromId);
+    }
+  }
+
+  private scheduleGapCheck(fromId: string): void {
+    if (this.closedManually || this.gapTimers.has(fromId)) return;
+    const expected = this.expectedChunkSeqByPeer.get(fromId) ?? 0;
+    const buffer = this.pendingChunksByPeer.get(fromId);
+    if (!buffer || buffer.size === 0 || buffer.has(expected)) return;
+
+    const timer = window.setTimeout(() => {
+      this.gapTimers.delete(fromId);
+      if (this.closedManually || !this.currentRoomCode) return;
+      const curExpected = this.expectedChunkSeqByPeer.get(fromId) ?? 0;
+      const curBuffer = this.pendingChunksByPeer.get(fromId);
+      if (curBuffer && curBuffer.size > 0 && !curBuffer.has(curExpected)) {
+        // Request sender to retransmit the missing relay sequence number
+        this.sendJson({
+          type: 'control',
+          targetId: fromId,
+          payload: { kind: 'chunk:nack', seq: curExpected },
+        });
+        this.scheduleGapCheck(fromId);
+      }
+    }, CHUNK_GAP_NACK_MS);
+    this.gapTimers.set(fromId, timer);
+  }
+
+  private attachResumeListeners(): void {
+    if (this.cleanupResumeListeners || typeof window === 'undefined') return;
+    const onResume = () => {
+      if (this.closedManually || !this.currentRoomCode || !this.peerId) return;
+      if (this.unsubscribers.length === 0) {
+        this.listenerRetryAttempt = 0;
+        this.attachRoomListeners(this.currentRoomCode, this.peerId, this.currentSenderId, false);
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') onResume();
+    };
+    window.addEventListener('online', onResume);
+    window.addEventListener('sharepro:resume', onResume);
+    document.addEventListener('visibilitychange', onVisibility);
+    this.cleanupResumeListeners = () => {
+      window.removeEventListener('online', onResume);
+      window.removeEventListener('sharepro:resume', onResume);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }
+
+  private scheduleListenerRetry(): void {
+    if (this.closedManually || this.listenerRetryTimer !== null || !this.currentRoomCode || !this.peerId) {
+      return;
+    }
+    const delayMs = Math.min(10_000, 1_200 * Math.pow(1.6, this.listenerRetryAttempt));
+    this.listenerRetryAttempt = Math.min(this.listenerRetryAttempt + 1, 6);
+    this.listenerRetryTimer = window.setTimeout(() => {
+      this.listenerRetryTimer = null;
+      if (!this.closedManually && this.currentRoomCode && this.peerId) {
+        this.attachRoomListeners(this.currentRoomCode, this.peerId, this.currentSenderId, false);
+      }
+    }, delayMs);
+  }
+
+  private stopListeners(resetState = true): void {
+    if (this.listenerRetryTimer !== null) {
+      window.clearTimeout(this.listenerRetryTimer);
+      this.listenerRetryTimer = null;
+    }
     while (this.unsubscribers.length > 0) {
       const unsub = this.unsubscribers.pop();
       try {
@@ -198,15 +316,26 @@ export class ShareSocketClient {
         // Ignore listener teardown errors
       }
     }
-    this.knownPeerIds.clear();
-    this.seenMessageIds.clear();
-    this.seenChunkIds.clear();
-    this.expectedChunkSeqByPeer.clear();
-    this.pendingChunksByPeer.clear();
+    if (resetState) {
+      this.clearGapTimers();
+      this.knownPeerIds.clear();
+      this.seenMessageIds.clear();
+      this.seenChunkIds.clear();
+      this.expectedChunkSeqByPeer.clear();
+      this.pendingChunksByPeer.clear();
+      this.sentRelayFrames.clear();
+    }
   }
 
-  private attachRoomListeners(roomCode: string, myPeerId: string, senderId: string | null): void {
-    this.stopListeners();
+  private attachRoomListeners(
+    roomCode: string,
+    myPeerId: string,
+    senderId: string | null,
+    resetState = true
+  ): void {
+    this.stopListeners(resetState);
+    this.currentSenderId = senderId;
+    this.attachResumeListeners();
 
     const peersCol = collection(db, 'rooms', roomCode, 'peers');
     const unsubPeers = onSnapshot(
@@ -267,6 +396,7 @@ export class ShareSocketClient {
       },
       (err) => {
         if (!this.closedManually) {
+          this.scheduleListenerRetry();
           this.emitMessage({
             type: 'error',
             message: formatFirebaseError(err, 'Connection to Firebase room lost.'),
@@ -295,11 +425,26 @@ export class ShareSocketClient {
         fresh.sort((a, b) => (a.data.createdAt || 0) - (b.data.createdAt || 0));
 
         for (const item of fresh) {
+          if (item.id.startsWith('inbox_') || item.id.startsWith('text_')) {
+            continue;
+          }
           let parsedPayload: unknown = null;
           try {
             parsedPayload = JSON.parse(item.data.payloadJson);
           } catch {
             parsedPayload = null;
+          }
+          // Intercept chunk:nack directly so missing relay frames retransmit immediately
+          if (
+            item.data.type === 'control' &&
+            parsedPayload &&
+            typeof parsedPayload === 'object' &&
+            (parsedPayload as { kind?: unknown }).kind === 'chunk:nack' &&
+            typeof (parsedPayload as { seq?: unknown }).seq === 'number'
+          ) {
+            void this.resendRelayFrame((parsedPayload as { seq: number }).seq);
+            void deleteDoc(doc(db, 'rooms', roomCode, 'messages', item.id)).catch(() => {});
+            continue;
           }
           this.emitMessage({
             type: item.data.type,
@@ -313,6 +458,7 @@ export class ShareSocketClient {
       },
       (err) => {
         if (!this.closedManually) {
+          this.scheduleListenerRetry();
           this.emitMessage({
             type: 'error',
             message: formatFirebaseError(err, 'Signaling stream interrupted.'),
@@ -355,6 +501,10 @@ export class ShareSocketClient {
           buffer.set(data.seq, payload);
 
           let expected = this.expectedChunkSeqByPeer.get(fromId) ?? 0;
+          if (data.seq < expected) {
+            void deleteDoc(doc(db, 'rooms', roomCode, 'chunks', change.doc.id)).catch(() => {});
+            return;
+          }
           while (buffer.has(expected)) {
             const orderedPayload = buffer.get(expected)!;
             buffer.delete(expected);
@@ -362,13 +512,20 @@ export class ShareSocketClient {
             expected += 1;
           }
           this.expectedChunkSeqByPeer.set(fromId, expected);
+          if (buffer.size === 0) {
+            this.clearGapTimer(fromId);
+          } else {
+            this.scheduleGapCheck(fromId);
+          }
 
           // Delete encrypted relay chunk right after reading to keep Firestore usage minimal
           void deleteDoc(doc(db, 'rooms', roomCode, 'chunks', change.doc.id)).catch(() => {});
         });
       },
       () => {
-        // Ignore transient chunk listener teardown errors
+        if (!this.closedManually) {
+          this.scheduleListenerRetry();
+        }
       }
     );
 
@@ -567,22 +724,69 @@ export class ShareSocketClient {
     }
   }
 
+  private async writeChunkWithRetry(
+    chunkId: string,
+    targetPeerId: string,
+    seq: number,
+    opaquePayload: Uint8Array
+  ): Promise<void> {
+    if (this.closedManually || !this.currentRoomCode || !this.peerId) {
+      throw new Error('Relay connection lost.');
+    }
+    const roomCode = this.currentRoomCode;
+    const fromId = this.peerId;
+    const dataBase64 = bytesToBase64Url(opaquePayload);
+
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (this.closedManually) throw new Error('Relay connection lost.');
+      try {
+        await withTimeout(
+          setDoc(doc(db, 'rooms', roomCode, 'chunks', chunkId), {
+            fromId,
+            targetId: targetPeerId,
+            seq,
+            dataBase64,
+            createdAt: Date.now(),
+          }),
+          15_000
+        );
+        return;
+      } catch (err) {
+        if (attempt === 3 || !isRetryableFirestoreError(err)) {
+          throw err;
+        }
+        await new Promise((r) => window.setTimeout(r, 350 * Math.pow(2, attempt)));
+      }
+    }
+  }
+
+  private async resendRelayFrame(seq: number): Promise<void> {
+    const cached = this.sentRelayFrames.get(seq);
+    if (!cached || this.closedManually || !this.currentRoomCode || !this.peerId) return;
+    const chunkId = `${String(seq).padStart(7, '0')}_r${generateId(5)}`;
+    try {
+      await this.writeChunkWithRetry(chunkId, cached.targetPeerId, seq, cached.payload);
+    } catch {
+      // Best-effort retransmit
+    }
+  }
+
   async sendRelayFrame(targetPeerId: string, opaquePayload: Uint8Array): Promise<void> {
     if (this.closedManually || !this.currentRoomCode || !this.peerId) {
       throw new Error('Relay connection lost.');
     }
     const seq = this.nextChunkSeqToSend;
     this.nextChunkSeqToSend += 1;
-    const chunkId = `${String(seq).padStart(7, '0')}_${generateId(6)}`;
-    const dataBase64 = bytesToBase64Url(opaquePayload);
 
-    await setDoc(doc(db, 'rooms', this.currentRoomCode, 'chunks', chunkId), {
-      fromId: this.peerId,
-      targetId: targetPeerId,
-      seq,
-      dataBase64,
-      createdAt: Date.now(),
-    });
+    // Buffer recent encrypted frames for fast NACK retransmission across mobile blips
+    this.sentRelayFrames.set(seq, { targetPeerId, payload: opaquePayload });
+    if (this.sentRelayFrames.size > MAX_RETRANSMIT_CACHE) {
+      const oldest = this.sentRelayFrames.keys().next().value;
+      if (oldest !== undefined) this.sentRelayFrames.delete(oldest);
+    }
+
+    const chunkId = `${String(seq).padStart(7, '0')}_${generateId(6)}`;
+    await this.writeChunkWithRetry(chunkId, targetPeerId, seq, opaquePayload);
   }
 
   getBufferedAmount(): number {
@@ -595,7 +799,10 @@ export class ShareSocketClient {
     const myPeerId = this.peerId;
     const role = this.myRole;
     this.currentRoomCode = null;
-    this.stopListeners();
+    this.currentSenderId = null;
+    this.cleanupResumeListeners?.();
+    this.cleanupResumeListeners = null;
+    this.stopListeners(true);
     if (roomCode && myPeerId) {
       void deleteDoc(doc(db, 'rooms', roomCode, 'peers', myPeerId)).catch(() => {});
       if (role === 'sender') {
@@ -842,6 +1049,14 @@ export class PeerLink {
           return;
         }
         if (state === 'disconnected' && this.transport === 'p2p') {
+          // Attempt ICE restart on brief mobile Wi-Fi/cellular switches before falling back
+          if (this.opts.initiator && typeof pc.restartIce === 'function') {
+            try {
+              pc.restartIce();
+            } catch {
+              // Ignore unsupported restartIce
+            }
+          }
           // Give brief mobile Wi-Fi hiccups 6 seconds to self-recover before giving up on P2P
           this.clearDisconnectGrace();
           this.disconnectGraceTimer = window.setTimeout(() => {
@@ -878,8 +1093,8 @@ export class PeerLink {
   private attachDataChannel(dc: RTCDataChannel): void {
     this.channels.push(dc);
     dc.binaryType = 'arraybuffer';
-    // 512 KB low threshold fires reliably on both Android Chrome and iOS Safari
-    dc.bufferedAmountLowThreshold = 512 * 1024;
+    // 256 KB low threshold fires reliably on Android WebView, Chrome Mobile, and iOS Safari
+    dc.bufferedAmountLowThreshold = 256 * 1024;
 
     dc.onopen = () => {
       if (this.closed) return;
@@ -1035,21 +1250,24 @@ export class PeerLink {
   async sendEncryptedFrame(frame: Uint8Array, channelHint?: number): Promise<void> {
     if (this.closed) throw new Error('Transfer channel closed.');
 
+    const highWaterBytes = isMobileOrWebView() ? 2 * 1024 * 1024 : 4 * 1024 * 1024;
     if (this.transport === 'p2p' && this.openChannels.length > 0) {
       const dc = this.pickChannel(channelHint);
-      if (!dc) {
-        throw new Error('Direct P2P connection was interrupted. Please keep both screens awake and retry.');
-      }
-      await this.waitForBufferSpace(dc, 4 * 1024 * 1024);
-      if (this.closed || dc.readyState !== 'open') {
-        const fallbackDc = this.pickChannel();
-        if (!fallbackDc) {
-          throw new Error('Direct P2P connection was interrupted. Please keep both screens awake and retry.');
+      if (dc) {
+        try {
+          await this.waitForBufferSpace(dc, highWaterBytes);
+          const targetDc = !this.closed && dc.readyState === 'open' ? dc : this.pickChannel();
+          if (targetDc) {
+            await this.waitForBufferSpace(targetDc, highWaterBytes);
+            return await this.sendOverChannel(targetDc, frame);
+          }
+        } catch {
+          // Fall through smoothly to relay when a DataChannel drops mid-transfer
         }
-        await this.waitForBufferSpace(fallbackDc, 4 * 1024 * 1024);
-        return this.sendOverChannel(fallbackDc, frame);
       }
-      return this.sendOverChannel(dc, frame);
+      if (!this.closed) {
+        this.setTransport('relay');
+      }
     }
 
     await this.opts.socket.sendRelayFrame(this.opts.remotePeerId, frame);
@@ -1131,9 +1349,9 @@ export async function streamEncryptedFile(params: {
     return { frame, end, len: end - start };
   };
 
-  // Relay fallback: pipeline up to 6 concurrent encrypted uploads while preserving strict sequence order
+  // Relay fallback: pipeline concurrent encrypted uploads while preserving strict sequence order
   if (link.mode === 'relay') {
-    const RELAY_CONCURRENCY = 6;
+    const RELAY_CONCURRENCY = isMobileOrWebView() ? 4 : 6;
     const inFlight = new Set<Promise<void>>();
     let sentBytes = 0;
 

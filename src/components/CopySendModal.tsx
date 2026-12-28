@@ -18,6 +18,7 @@ interface CopySendModalProps {
   onClose: () => void;
   pairedDevice: PairedDevice | null;
   pairedPresence: PairedPresence;
+  connectedPeerCount?: number;
   texts: SharedTextMessage[];
   onSendText: (text: string) => Promise<boolean>;
   onDeleteText: (id: string) => void;
@@ -55,6 +56,7 @@ export function CopySendModal({
   onClose,
   pairedDevice,
   pairedPresence,
+  connectedPeerCount = 0,
   texts,
   onSendText,
   onDeleteText,
@@ -96,7 +98,10 @@ export function CopySendModal({
       setDraft('');
       setFeedback({
         kind: 'ok',
-        text: `Sent encrypted text to ${pairedDevice.remoteName}.`,
+        text:
+          connectedPeerCount > 1
+            ? `Broadcasted encrypted text to ${connectedPeerCount} connected devices.`
+            : `Sent encrypted text to ${pairedDevice.remoteName}.`,
       });
     } else {
       setFeedback({
@@ -139,7 +144,9 @@ export function CopySendModal({
               </h2>
               <p className="text-xs text-[#4C5B6E] truncate">
                 {pairedDevice
-                  ? `${pairedDevice.remoteName} · ${pairedPresence === 'online' ? 'Online' : 'Will deliver when online'}`
+                  ? connectedPeerCount > 1
+                    ? `${connectedPeerCount} devices connected · Instant sync`
+                    : `${pairedDevice.remoteName} · ${pairedPresence === 'online' ? 'Instant sync' : 'Will deliver when online'}`
                   : 'Send encrypted copied text between paired devices'}
               </p>
             </div>

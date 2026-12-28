@@ -23,23 +23,38 @@ const MAX_JSON_MESSAGE_BYTES = 128 * 1024;
 const MAX_BINARY_FRAME_BYTES = 512 * 1024;
 const MAX_HTTP_EVENT_QUEUE = 400;
 const MAX_HTTP_BINARY_QUEUE_BYTES = 24 * 1024 * 1024;
+const MAX_RECONNECT_BINARY_QUEUE_BYTES = 16 * 1024 * 1024;
+const MAX_CLIPBOARD_HISTORY = 50;
+const PEER_RECONNECT_GRACE_MS = 20 * 1000;
 const ROOM_IDLE_TTL_MS = 30 * 60 * 1000;
-const HEARTBEAT_INTERVAL_MS = 25 * 1000;
+const HEARTBEAT_INTERVAL_MS = 15 * 1000;
 const HTTP_PEER_STALE_MS = 90 * 1000;
+const CLIENT_ID_REGEX = /^[A-Za-z0-9_-]{6,40}$/;
 
 interface QueuedBinaryItem {
   fromId: string;
   payload: Buffer;
 }
 
+interface QueuedClipboardItem {
+  id: string;
+  fromId: string;
+  fromRole: 'sender' | 'receiver';
+  payload: unknown;
+  createdAt: number;
+}
+
 interface PeerClient {
   id: string;
+  clientId: string | null;
   role: 'sender' | 'receiver';
   transport: 'ws' | 'http';
   socket: WebSocket | null;
   roomCode: string | null;
   isAlive: boolean;
   lastSeenAt: number;
+  detachedAt: number | null;
+  disconnectTimer: ReturnType<typeof setTimeout> | null;
   label: string;
   joinedAt: number;
   msgWindowStart: number;
@@ -49,24 +64,54 @@ interface PeerClient {
   httpEventQueue: Array<Record<string, unknown>>;
   httpBinaryQueue: QueuedBinaryItem[];
   httpBinaryBytes: number;
+  reconnectEventQueue: Array<Record<string, unknown>>;
+  reconnectBinaryQueue: QueuedBinaryItem[];
+  reconnectBinaryBytes: number;
 }
 
 interface RoomState {
   code: string;
   senderId: string | null;
   peers: Map<string, PeerClient>;
+  clipboardHistory: QueuedClipboardItem[];
   createdAt: number;
   lastActivityAt: number;
 }
 
 const rooms = new Map<string, RoomState>();
 
+function clearDisconnectTimer(peer: PeerClient): void {
+  if (peer.disconnectTimer) {
+    clearTimeout(peer.disconnectTimer);
+    peer.disconnectTimer = null;
+  }
+  peer.detachedAt = null;
+}
+
+function sanitizeClientId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim();
+  return CLIENT_ID_REGEX.test(cleaned) ? cleaned : null;
+}
+
 function deliverJsonToPeer(peer: PeerClient, payload: Record<string, unknown>): void {
-  if (peer.transport === 'ws' && peer.socket && peer.socket.readyState === WebSocket.OPEN) {
-    try {
-      peer.socket.send(JSON.stringify(payload));
-    } catch {
-      // Ignore send errors on closing sockets
+  if (peer.transport === 'ws') {
+    if (peer.socket && peer.socket.readyState === WebSocket.OPEN) {
+      try {
+        peer.socket.send(JSON.stringify(payload));
+      } catch {
+        if (peer.reconnectEventQueue.length >= MAX_HTTP_EVENT_QUEUE) {
+          peer.reconnectEventQueue.shift();
+        }
+        peer.reconnectEventQueue.push(payload);
+      }
+      return;
+    }
+    if (peer.detachedAt !== null) {
+      if (peer.reconnectEventQueue.length >= MAX_HTTP_EVENT_QUEUE) {
+        peer.reconnectEventQueue.shift();
+      }
+      peer.reconnectEventQueue.push(payload);
     }
     return;
   }
@@ -79,10 +124,25 @@ function deliverJsonToPeer(peer: PeerClient, payload: Record<string, unknown>): 
 }
 
 function deliverBinaryToPeer(peer: PeerClient, fromId: string, payload: Buffer): boolean {
-  if (peer.transport === 'ws' && peer.socket && peer.socket.readyState === WebSocket.OPEN) {
-    const outbound = encodeRelayFrame(fromId, payload);
-    peer.socket.send(outbound, { binary: true });
-    return true;
+  if (peer.transport === 'ws') {
+    if (peer.socket && peer.socket.readyState === WebSocket.OPEN) {
+      const outbound = encodeRelayFrame(fromId, payload);
+      try {
+        peer.socket.send(outbound, { binary: true });
+        return true;
+      } catch {
+        // Queue for seamless flush on reconnect
+      }
+    }
+    if (peer.detachedAt !== null) {
+      if (peer.reconnectBinaryBytes + payload.length > MAX_RECONNECT_BINARY_QUEUE_BYTES) {
+        return false;
+      }
+      peer.reconnectBinaryQueue.push({ fromId, payload: Buffer.from(payload) });
+      peer.reconnectBinaryBytes += payload.length;
+      return true;
+    }
+    return false;
   }
   if (peer.transport === 'http') {
     if (peer.httpBinaryBytes + payload.length > MAX_HTTP_BINARY_QUEUE_BYTES) {
@@ -93,6 +153,34 @@ function deliverBinaryToPeer(peer: PeerClient, fromId: string, payload: Buffer):
     return true;
   }
   return false;
+}
+
+function flushReconnectQueues(peer: PeerClient): void {
+  if (!peer.socket || peer.socket.readyState !== WebSocket.OPEN) return;
+
+  if (peer.reconnectEventQueue.length > 0) {
+    const events = peer.reconnectEventQueue.splice(0, peer.reconnectEventQueue.length);
+    for (const evt of events) {
+      try {
+        peer.socket.send(JSON.stringify(evt));
+      } catch {
+        peer.reconnectEventQueue.unshift(evt);
+        return;
+      }
+    }
+  }
+
+  while (peer.reconnectBinaryQueue.length > 0) {
+    const item = peer.reconnectBinaryQueue[0];
+    const outbound = encodeRelayFrame(item.fromId, item.payload);
+    try {
+      peer.socket.send(outbound, { binary: true });
+      peer.reconnectBinaryQueue.shift();
+      peer.reconnectBinaryBytes = Math.max(0, peer.reconnectBinaryBytes - item.payload.length);
+    } catch {
+      return;
+    }
+  }
 }
 
 function sanitizeLabel(raw: unknown, fallback: string): string {
@@ -118,6 +206,14 @@ function createPeerId(): string {
   return crypto.randomUUID().replace(/-/g, '').slice(0, 16);
 }
 
+function findPeerByClientId(room: RoomState, clientId: string | null): PeerClient | null {
+  if (!clientId) return null;
+  for (const peer of room.peers.values()) {
+    if (peer.clientId === clientId) return peer;
+  }
+  return null;
+}
+
 function broadcastRoomPresence(room: RoomState): void {
   const peerList = Array.from(room.peers.values()).map((peer) => ({
     id: peer.id,
@@ -136,7 +232,77 @@ function broadcastRoomPresence(room: RoomState): void {
   }
 }
 
+function broadcastToRoom(
+  room: RoomState,
+  sender: PeerClient,
+  msgType: 'control' | 'clipboard:broadcast',
+  payload: unknown,
+  historyId?: string
+): number {
+  const createdAt = Date.now();
+  const itemId =
+    typeof historyId === 'string' && historyId.length > 0
+      ? historyId.slice(0, 64)
+      : `${createdAt}_${createPeerId().slice(0, 8)}`;
+
+  if (msgType === 'clipboard:broadcast') {
+    const alreadyExists = room.clipboardHistory.some((item) => item.id === itemId);
+    if (!alreadyExists) {
+      room.clipboardHistory.push({
+        id: itemId,
+        fromId: sender.id,
+        fromRole: sender.role,
+        payload,
+        createdAt,
+      });
+      if (room.clipboardHistory.length > MAX_CLIPBOARD_HISTORY) {
+        room.clipboardHistory.splice(0, room.clipboardHistory.length - MAX_CLIPBOARD_HISTORY);
+      }
+    }
+  }
+
+  let delivered = 0;
+  for (const other of room.peers.values()) {
+    if (other.id === sender.id) continue;
+    deliverJsonToPeer(other, {
+      type: msgType,
+      id: itemId,
+      fromId: sender.id,
+      fromRole: sender.role,
+      payload: payload ?? null,
+      createdAt,
+    });
+    delivered += 1;
+  }
+  return delivered;
+}
+
+function replayClipboardHistory(room: RoomState, peer: PeerClient): void {
+  const items = room.clipboardHistory.filter((item) => item.fromId !== peer.id);
+  if (items.length === 0) return;
+  deliverJsonToPeer(peer, {
+    type: 'clipboard:sync',
+    roomCode: room.code,
+    items,
+  });
+}
+
+function detachPeerSocket(peer: PeerClient, socket: WebSocket): void {
+  if (peer.socket !== socket) return;
+  peer.socket = null;
+  if (!peer.roomCode) return;
+  if (peer.disconnectTimer) return;
+  peer.detachedAt = Date.now();
+  peer.disconnectTimer = setTimeout(() => {
+    peer.disconnectTimer = null;
+    if (!peer.socket) {
+      removePeerFromRoom(peer);
+    }
+  }, PEER_RECONNECT_GRACE_MS);
+}
+
 function removePeerFromRoom(peer: PeerClient): void {
+  clearDisconnectTimer(peer);
   if (!peer.roomCode) return;
   const room = rooms.get(peer.roomCode);
   peer.roomCode = null;
@@ -149,6 +315,9 @@ function removePeerFromRoom(peer: PeerClient): void {
   peer.httpEventQueue = [];
   peer.httpBinaryQueue = [];
   peer.httpBinaryBytes = 0;
+  peer.reconnectEventQueue = [];
+  peer.reconnectBinaryQueue = [];
+  peer.reconnectBinaryBytes = 0;
   room.lastActivityAt = Date.now();
 
   if (room.peers.size === 0) {
@@ -236,6 +405,7 @@ function createRoomWithPeer(peer: PeerClient, requestedCode?: string): RoomState
     code,
     senderId: peer.id,
     peers: new Map([[peer.id, peer]]),
+    clipboardHistory: [],
     createdAt: Date.now(),
     lastActivityAt: Date.now(),
   };
@@ -308,12 +478,15 @@ async function startServer(): Promise<void> {
     const peerId = createPeerId();
     const peer: PeerClient = {
       id: peerId,
+      clientId: sanitizeClientId(req.body?.clientId),
       role: 'sender',
       transport: 'http',
       socket: null,
       roomCode: null,
       isAlive: true,
       lastSeenAt: Date.now(),
+      detachedAt: null,
+      disconnectTimer: null,
       label: sanitizeLabel(req.body?.label, 'Sender'),
       joinedAt: Date.now(),
       msgWindowStart: Date.now(),
@@ -323,6 +496,9 @@ async function startServer(): Promise<void> {
       httpEventQueue: [],
       httpBinaryQueue: [],
       httpBinaryBytes: 0,
+      reconnectEventQueue: [],
+      reconnectBinaryQueue: [],
+      reconnectBinaryBytes: 0,
     };
 
     const room = createRoomWithPeer(peer, req.body?.roomCode);
@@ -353,12 +529,15 @@ async function startServer(): Promise<void> {
     const peerId = createPeerId();
     const peer: PeerClient = {
       id: peerId,
+      clientId: sanitizeClientId(req.body?.clientId),
       role: 'receiver',
       transport: 'http',
       socket: null,
       roomCode: code,
       isAlive: true,
       lastSeenAt: Date.now(),
+      detachedAt: null,
+      disconnectTimer: null,
       label: sanitizeLabel(req.body?.label, 'Receiver'),
       joinedAt: Date.now(),
       msgWindowStart: Date.now(),
@@ -368,6 +547,9 @@ async function startServer(): Promise<void> {
       httpEventQueue: [],
       httpBinaryQueue: [],
       httpBinaryBytes: 0,
+      reconnectEventQueue: [],
+      reconnectBinaryQueue: [],
+      reconnectBinaryBytes: 0,
     };
 
     room.peers.set(peer.id, peer);
@@ -388,6 +570,49 @@ async function startServer(): Promise<void> {
     broadcastRoomPresence(room);
 
     res.json({ roomCode: code, peerId: peer.id, senderId: room.senderId });
+  });
+
+  app.post('/api/rooms/:code/broadcast', (req, res) => {
+    const code = String(req.params.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!ROOM_CODE_REGEX.test(code)) {
+      res.status(400).json({ error: 'Invalid room code.' });
+      return;
+    }
+    const room = rooms.get(code);
+    if (!room) {
+      res.status(404).json({ error: 'Room not found.' });
+      return;
+    }
+    const peerId = typeof req.body?.peerId === 'string' ? req.body.peerId : '';
+    const sender = room.peers.get(peerId) || findPeerByClientId(room, sanitizeClientId(req.body?.clientId));
+    if (!sender) {
+      res.status(404).json({ error: 'Peer not found.' });
+      return;
+    }
+    if (isJsonRateLimited(sender)) {
+      res.status(429).json({ error: 'Too many messages.' });
+      return;
+    }
+    sender.lastSeenAt = Date.now();
+    room.lastActivityAt = Date.now();
+    const historyId = typeof req.body?.id === 'string' ? req.body.id : undefined;
+    const delivered = broadcastToRoom(room, sender, 'clipboard:broadcast', req.body?.payload ?? null, historyId);
+    res.json({ ok: true, delivered });
+  });
+
+  app.get('/api/rooms/:code/clipboard', (req, res) => {
+    const code = String(req.params.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!ROOM_CODE_REGEX.test(code)) {
+      res.status(400).json({ error: 'Invalid room code.', items: [] });
+      return;
+    }
+    const room = rooms.get(code);
+    if (!room) {
+      res.json({ items: [] });
+      return;
+    }
+    const excludeId = typeof req.query.peerId === 'string' ? req.query.peerId : '';
+    res.json({ items: room.clipboardHistory.filter((item) => item.fromId !== excludeId) });
   });
 
   app.post('/api/rooms/:code/leave', (req, res) => {
@@ -537,15 +762,17 @@ async function startServer(): Promise<void> {
   });
 
   wss.on('connection', (socket) => {
-    const peerId = createPeerId();
-    const peer: PeerClient = {
-      id: peerId,
+    let peer: PeerClient = {
+      id: createPeerId(),
+      clientId: null,
       role: 'receiver',
       transport: 'ws',
       socket,
       roomCode: null,
       isAlive: true,
       lastSeenAt: Date.now(),
+      detachedAt: null,
+      disconnectTimer: null,
       label: 'Device',
       joinedAt: Date.now(),
       msgWindowStart: Date.now(),
@@ -555,9 +782,12 @@ async function startServer(): Promise<void> {
       httpEventQueue: [],
       httpBinaryQueue: [],
       httpBinaryBytes: 0,
+      reconnectEventQueue: [],
+      reconnectBinaryQueue: [],
+      reconnectBinaryBytes: 0,
     };
 
-    deliverJsonToPeer(peer, { type: 'welcome', peerId });
+    deliverJsonToPeer(peer, { type: 'welcome', peerId: peer.id });
 
     socket.on('pong', () => {
       peer.isAlive = true;
@@ -566,6 +796,7 @@ async function startServer(): Promise<void> {
 
     socket.on('message', (raw, isBinary) => {
       peer.lastSeenAt = Date.now();
+      peer.isAlive = true;
 
       if (isBinary) {
         const buffer = Buffer.isBuffer(raw)
@@ -592,7 +823,10 @@ async function startServer(): Promise<void> {
         if (target.transport === 'ws' && target.socket && target.socket.bufferedAmount > 8 * 1024 * 1024) {
           deliverJsonToPeer(peer, { type: 'relay:backpressure', peerId: target.id });
         }
-        deliverBinaryToPeer(target, peer.id, parsed.payload);
+        const ok = deliverBinaryToPeer(target, peer.id, parsed.payload);
+        if (!ok) {
+          deliverJsonToPeer(peer, { type: 'relay:backpressure', peerId: target.id });
+        }
         return;
       }
 
@@ -624,6 +858,43 @@ async function startServer(): Promise<void> {
       }
 
       if (msgType === 'room:create') {
+        const reqClientId = sanitizeClientId(message.clientId);
+        const cleanReq =
+          typeof message.roomCode === 'string'
+            ? message.roomCode.toUpperCase().replace(/[^A-Z0-9]/g, '')
+            : '';
+        const existingRoom = ROOM_CODE_REGEX.test(cleanReq) ? rooms.get(cleanReq) : undefined;
+        const existingPeer = existingRoom ? findPeerByClientId(existingRoom, reqClientId) : null;
+
+        // Seamless host reconnect without dropping in-flight room state
+        if (existingRoom && existingPeer) {
+          clearDisconnectTimer(existingPeer);
+          if (existingPeer.socket && existingPeer.socket !== socket) {
+            try {
+              existingPeer.socket.close();
+            } catch {
+              // Ignore
+            }
+          }
+          existingPeer.socket = socket;
+          existingPeer.isAlive = true;
+          existingPeer.lastSeenAt = Date.now();
+          existingPeer.label = sanitizeLabel(message.label, existingPeer.label);
+          if (!existingRoom.senderId) existingRoom.senderId = existingPeer.id;
+          peer = existingPeer;
+          deliverJsonToPeer(peer, {
+            type: 'room:created',
+            roomCode: existingRoom.code,
+            peerId: peer.id,
+            resumed: true,
+          });
+          flushReconnectQueues(peer);
+          replayClipboardHistory(existingRoom, peer);
+          broadcastRoomPresence(existingRoom);
+          return;
+        }
+
+        peer.clientId = reqClientId;
         peer.label = sanitizeLabel(message.label, 'Sender');
         const room = createRoomWithPeer(
           peer,
@@ -637,6 +908,7 @@ async function startServer(): Promise<void> {
           type: 'room:created',
           roomCode: room.code,
           peerId: peer.id,
+          resumed: false,
         });
         broadcastRoomPresence(room);
         return;
@@ -653,9 +925,60 @@ async function startServer(): Promise<void> {
           return;
         }
 
-        const room = rooms.get(code);
+        let room = rooms.get(code);
+        // Auto-create persistent pairing rooms when requested by paired clients
+        if (!room && message.autoCreate === true) {
+          peer.clientId = sanitizeClientId(message.clientId);
+          peer.label = sanitizeLabel(message.label, 'Device');
+          const created = createRoomWithPeer(peer, code);
+          if (!created) {
+            deliverJsonToPeer(peer, { type: 'error', message: 'Server is busy. Please try again shortly.' });
+            return;
+          }
+          room = created;
+          deliverJsonToPeer(peer, {
+            type: 'room:joined',
+            roomCode: code,
+            peerId: peer.id,
+            senderId: room.senderId,
+            resumed: false,
+          });
+          broadcastRoomPresence(room);
+          return;
+        }
+
         if (!room) {
           deliverJsonToPeer(peer, { type: 'error', code: 'ROOM_NOT_FOUND', message: 'No active transfer found for that code.' });
+          return;
+        }
+
+        const reqClientId = sanitizeClientId(message.clientId);
+        const existingPeer = findPeerByClientId(room, reqClientId);
+        if (existingPeer) {
+          clearDisconnectTimer(existingPeer);
+          if (existingPeer.socket && existingPeer.socket !== socket) {
+            try {
+              existingPeer.socket.close();
+            } catch {
+              // Ignore
+            }
+          }
+          existingPeer.socket = socket;
+          existingPeer.isAlive = true;
+          existingPeer.lastSeenAt = Date.now();
+          existingPeer.label = sanitizeLabel(message.label, existingPeer.label);
+          peer = existingPeer;
+          room.lastActivityAt = Date.now();
+          deliverJsonToPeer(peer, {
+            type: 'room:joined',
+            roomCode: code,
+            peerId: peer.id,
+            senderId: room.senderId,
+            resumed: true,
+          });
+          flushReconnectQueues(peer);
+          replayClipboardHistory(room, peer);
+          broadcastRoomPresence(room);
           return;
         }
 
@@ -665,6 +988,7 @@ async function startServer(): Promise<void> {
         }
 
         removePeerFromRoom(peer);
+        peer.clientId = reqClientId;
         peer.role = 'receiver';
         peer.label = sanitizeLabel(message.label, 'Receiver');
         peer.roomCode = code;
@@ -676,6 +1000,7 @@ async function startServer(): Promise<void> {
           roomCode: code,
           peerId: peer.id,
           senderId: room.senderId,
+          resumed: false,
         });
 
         for (const other of room.peers.values()) {
@@ -690,6 +1015,7 @@ async function startServer(): Promise<void> {
             },
           });
         }
+        replayClipboardHistory(room, peer);
         broadcastRoomPresence(room);
         return;
       }
@@ -699,15 +1025,50 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (msgType === 'clipboard:sync') {
+        if (!peer.roomCode) return;
+        const room = rooms.get(peer.roomCode);
+        if (!room) return;
+        replayClipboardHistory(room, peer);
+        return;
+      }
+
+      if (msgType === 'clipboard:broadcast') {
+        if (!peer.roomCode) return;
+        const room = rooms.get(peer.roomCode);
+        if (!room) return;
+        room.lastActivityAt = Date.now();
+        const historyId = typeof message.id === 'string' ? message.id : undefined;
+        const delivered = broadcastToRoom(
+          room,
+          peer,
+          'clipboard:broadcast',
+          message.payload ?? null,
+          historyId
+        );
+        deliverJsonToPeer(peer, {
+          type: 'clipboard:ack',
+          id: historyId ?? null,
+          delivered,
+        });
+        return;
+      }
+
       if (msgType === 'signal' || msgType === 'control') {
         if (!peer.roomCode) return;
         const room = rooms.get(peer.roomCode);
         if (!room) return;
         const targetId = typeof message.targetId === 'string' ? message.targetId : '';
+        room.lastActivityAt = Date.now();
+
+        if (msgType === 'control' && (message.broadcast === true || targetId === '*')) {
+          broadcastToRoom(room, peer, 'control', message.payload ?? null);
+          return;
+        }
+
         const target = room.peers.get(targetId);
         if (!target || target.id === peer.id) return;
 
-        room.lastActivityAt = Date.now();
         deliverJsonToPeer(target, {
           type: msgType,
           fromId: peer.id,
@@ -719,11 +1080,11 @@ async function startServer(): Promise<void> {
     });
 
     socket.on('close', () => {
-      removePeerFromRoom(peer);
+      detachPeerSocket(peer, socket);
     });
 
     socket.on('error', () => {
-      removePeerFromRoom(peer);
+      detachPeerSocket(peer, socket);
     });
   });
 
@@ -732,10 +1093,17 @@ async function startServer(): Promise<void> {
 
     for (const [code, room] of rooms.entries()) {
       for (const peer of Array.from(room.peers.values())) {
-        if (peer.transport === 'ws' && peer.socket) {
+        if (peer.transport === 'ws') {
+          if (!peer.socket) {
+            if (peer.detachedAt !== null && now - peer.detachedAt > PEER_RECONNECT_GRACE_MS) {
+              removePeerFromRoom(peer);
+            }
+            continue;
+          }
           if (!peer.isAlive) {
-            removePeerFromRoom(peer);
-            peer.socket.terminate();
+            const deadSocket = peer.socket;
+            detachPeerSocket(peer, deadSocket);
+            deadSocket.terminate();
             continue;
           }
           peer.isAlive = false;
@@ -751,6 +1119,7 @@ async function startServer(): Promise<void> {
 
       if (room.peers.size === 0 || now - room.lastActivityAt > ROOM_IDLE_TTL_MS) {
         for (const peer of room.peers.values()) {
+          clearDisconnectTimer(peer);
           deliverJsonToPeer(peer, { type: 'room:expired', roomCode: code });
           peer.roomCode = null;
         }

@@ -196,8 +196,10 @@ export default function App() {
   const [copySendOpen, setCopySendOpen] = useState(false);
   const [sharedTexts, setSharedTexts] = useState<SharedTextMessage[]>(() => loadSharedTexts());
   const [unreadTextCount, setUnreadTextCount] = useState(0);
+  const [pairedPeerCount, setPairedPeerCount] = useState(0);
   const copySendOpenRef = useRef(false);
   const seenInboxIdsRef = useRef<Set<string>>(new Set());
+  const seenSharedTextIdsRef = useRef<Set<string>>(new Set());
   copySendOpenRef.current = copySendOpen;
   pairedDeviceRef.current = pairedDevice;
   pairedPresenceRef.current = pairedPresence;
@@ -342,7 +344,9 @@ export default function App() {
   const receiverHistoryLoggedRef = useRef(false);
   const receiverStatusRef = useRef<ReceiverStatus>('idle');
   const receiverDecryptQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const receiverPreKeyFramesRef = useRef<Uint8Array[]>([]);
   const receiverPendingFilesRef = useRef<Set<number>>(new Set());
+  const processIncomingBinaryFrameRef = useRef<(frame: Uint8Array) => void>(() => {});
   const handleAddFilesRef = useRef<(items: QueuedFile[], autoSendNow?: boolean) => Promise<void>>(
     async () => {}
   );
@@ -595,6 +599,7 @@ export default function App() {
     receiverStartTimeRef.current = null;
     receiverHistoryLoggedRef.current = false;
     receiverPendingFilesRef.current.clear();
+    receiverPreKeyFramesRef.current = [];
     receiverDecryptQueueRef.current = Promise.resolve();
   }, []);
 
@@ -610,6 +615,7 @@ export default function App() {
       clearPairedDevice();
       setPairedDevice(null);
       setPairedPresence('disconnected');
+      setPairedPeerCount(0);
       setPairQrStatus('idle');
       setPairQrCode(null);
       setPairQrUrl(null);
@@ -685,6 +691,12 @@ export default function App() {
         },
         onTextReceived: (textItem) => {
           if (pairClientRef.current !== client) return;
+          if (seenSharedTextIdsRef.current.has(textItem.id)) return;
+          seenSharedTextIdsRef.current.add(textItem.id);
+          if (seenSharedTextIdsRef.current.size > 250) {
+            const oldest = seenSharedTextIdsRef.current.values().next().value;
+            if (oldest) seenSharedTextIdsRef.current.delete(oldest);
+          }
           setSharedTexts(appendSharedText(textItem));
           if (!copySendOpenRef.current) {
             setUnreadTextCount((prev) => prev + 1);
@@ -702,9 +714,14 @@ export default function App() {
             { forceWhenVisible: false }
           );
         },
-        onPresenceChange: (presence, remotePeer) => {
+        onPresenceChange: (presence, remotePeer, peerCount) => {
           if (pairClientRef.current !== client) return;
           setPairedPresence(presence);
+          if (typeof peerCount === 'number') {
+            setPairedPeerCount(peerCount);
+          } else if (presence === 'offline' || presence === 'disconnected') {
+            setPairedPeerCount(0);
+          }
 
           if (presence === 'online' && remotePeer) {
             // Update remote label live if peer renamed itself before connecting
@@ -871,7 +888,9 @@ export default function App() {
 
     const handleOnline = () => {
       const current = pairedDeviceRef.current;
-      if (current && !pairClientRef.current) {
+      if (pairClientRef.current) {
+        pairClientRef.current.refreshConnection();
+      } else if (current) {
         void openPairChannel({
           linkCode: current.linkCode,
           sharedKeyBase64: current.sharedKeyBase64,
@@ -881,14 +900,24 @@ export default function App() {
       }
     };
 
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        handleOnline();
+      }
+    };
+
     const handlePageHide = () => {
       pairClientRef.current?.close();
     };
 
     window.addEventListener('online', handleOnline);
+    window.addEventListener('sharepro:resume', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('pagehide', handlePageHide);
     return () => {
       window.removeEventListener('online', handleOnline);
+      window.removeEventListener('sharepro:resume', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('pagehide', handlePageHide);
       cleanupSender();
       cleanupReceiver();
@@ -1834,6 +1863,12 @@ export default function App() {
       })),
     });
     setReceiverStatus('ready');
+    if (receiverPreKeyFramesRef.current.length > 0) {
+      const queued = receiverPreKeyFramesRef.current.splice(0, receiverPreKeyFramesRef.current.length);
+      for (const bufferedFrame of queued) {
+        processIncomingBinaryFrameRef.current(bufferedFrame);
+      }
+    }
   }, []);
 
   const connectReceiver = useCallback(
@@ -1898,16 +1933,22 @@ export default function App() {
                   }
                 },
                 onBinaryFrame: (frame) => {
-                  const activeKey = receiverKeyRef.current;
-                  if (!activeKey) return;
-                  receiverDecryptQueueRef.current = receiverDecryptQueueRef.current
-                    .then(async () => {
-                      let decoded: { fileIndex: number; chunkIndex: number; plaintext: Uint8Array };
-                      try {
-                        decoded = await decryptChunkFrame(activeKey, frame);
-                      } catch {
-                        throw new Error('CRYPTO_ERROR');
+                  const processFrame = (incoming: Uint8Array) => {
+                    const activeKey = receiverKeyRef.current;
+                    if (!activeKey) {
+                      if (receiverPreKeyFramesRef.current.length < 64) {
+                        receiverPreKeyFramesRef.current.push(incoming);
                       }
+                      return;
+                    }
+                    receiverDecryptQueueRef.current = receiverDecryptQueueRef.current
+                      .then(async () => {
+                        let decoded: { fileIndex: number; chunkIndex: number; plaintext: Uint8Array };
+                        try {
+                          decoded = await decryptChunkFrame(activeKey, incoming);
+                        } catch {
+                          throw new Error('CRYPTO_ERROR');
+                        }
                       const { fileIndex, chunkIndex, plaintext } = decoded;
                       let expected = receiverNextChunkRef.current.get(fileIndex) ?? 0;
                       if (chunkIndex < expected) return;
@@ -1995,6 +2036,9 @@ export default function App() {
                       }
                       setReceiverStatus('error');
                     });
+                  };
+                  processIncomingBinaryFrameRef.current = processFrame;
+                  processFrame(frame);
                 },
               });
               receiverLinkRef.current = link;
@@ -2602,6 +2646,7 @@ export default function App() {
         onClose={() => setCopySendOpen(false)}
         pairedDevice={pairedDevice}
         pairedPresence={pairedPresence}
+        connectedPeerCount={pairedPeerCount}
         texts={sharedTexts}
         onSendText={handleSendSharedText}
         onDeleteText={(id) => setSharedTexts(removeSharedText(id))}

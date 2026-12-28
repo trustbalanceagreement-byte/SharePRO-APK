@@ -20,6 +20,7 @@ import {
   importRoomKey,
 } from './crypto';
 import { db, diagnoseFirestoreError } from './firebase';
+import { ShareWsClient } from './wsClient';
 import type {
   EncryptedEnvelope,
   IncomingTransferNotice,
@@ -120,7 +121,11 @@ export interface PairRoomClientOptions {
   myType: 'mobile' | 'desktop';
   expectedRemoteDeviceId?: string;
   isFreshRoom?: boolean;
-  onPresenceChange: (presence: PairedPresence, remotePeer?: { id: string; label: string }) => void;
+  onPresenceChange: (
+    presence: PairedPresence,
+    remotePeer?: { id: string; label: string },
+    peerCount?: number
+  ) => void;
   onMessage: (fromId: string, message: PairControlMessage) => void;
   onInboxChange?: (items: OfflineInboxItem[]) => void;
   onTextReceived?: (item: SharedTextMessage) => void;
@@ -128,25 +133,32 @@ export interface PairRoomClientOptions {
 }
 
 /**
- * Persistent bidirectional pairing room backed by Firestore.
+ * Persistent bidirectional pairing room backed by Firestore + instant WebSocket broadcast.
  * - Never deletes the room doc on normal tab close so paired devices reconnect seamlessly.
- * - All control messages are AES-256-GCM encrypted with the shared pairing key.
+ * - All control & clipboard messages are AES-256-GCM encrypted with the shared pairing key.
+ * - Broadcasts Copy Send texts instantaneously to ALL connected mobile & desktop peers.
  * - Uses single-field where() listeners (zero composite index required).
  */
 export class PairRoomClient {
   private opts: PairRoomClientOptions;
   private cryptoKey: CryptoKey | null = null;
+  private wsClient: ShareWsClient | null = null;
   private unsubscribers: Unsubscribe[] = [];
   private seenMessageIds = new Set<string>();
+  private seenTextIds = new Set<string>();
   private liveRemotePeerIds = new Set<string>();
+  private wsRemotePeerIds = new Set<string>();
   private lastRemotePeerId: string | null = null;
   private closed = false;
   private connected = false;
   private firestoreRole: 'sender' | 'receiver';
   private heartbeatTimer: number | null = null;
   private retryTimer: number | null = null;
+  private listenerRetryTimer: number | null = null;
   private retryAttempt = 0;
+  private listenerRetryAttempt = 0;
   private inboxItems = new Map<string, OfflineInboxItem>();
+  private cleanupResumeListeners: (() => void) | null = null;
 
   constructor(opts: PairRoomClientOptions) {
     this.opts = opts;
@@ -164,13 +176,18 @@ export class PairRoomClient {
     return first ?? null;
   }
 
+  get onlinePeerCount(): number {
+    return Math.max(this.liveRemotePeerIds.size, this.wsRemotePeerIds.size);
+  }
+
   get isPeerOnline(): boolean {
-    return this.liveRemotePeerIds.size > 0;
+    return this.onlinePeerCount > 0;
   }
 
   updateMyName(name: string): void {
     const clean = sanitizeLabel(name);
     this.opts.myName = clean;
+    this.wsClient?.updateLabel(clean);
     if (this.closed || !this.connected) return;
     void setDoc(
       doc(db, 'rooms', this.opts.linkCode, 'peers', this.opts.myDeviceId),
@@ -188,9 +205,109 @@ export class PairRoomClient {
     this.opts.expectedRemoteDeviceId = remoteDeviceId;
   }
 
+  private rememberTextId(textId: string): boolean {
+    if (this.seenTextIds.has(textId)) return false;
+    this.seenTextIds.add(textId);
+    if (this.seenTextIds.size > 250) {
+      const oldest = this.seenTextIds.values().next().value;
+      if (oldest) this.seenTextIds.delete(oldest);
+    }
+    return true;
+  }
+
+  private ensureWsClient(): void {
+    if (this.wsClient || this.closed) return;
+    const ws = new ShareWsClient({
+      roomCode: this.opts.linkCode,
+      clientId: this.opts.myDeviceId,
+      label: sanitizeLabel(this.opts.myName),
+      role: this.opts.myRole,
+      autoCreate: true,
+      onPresence: (peers) => {
+        if (this.closed) return;
+        const myWsId = ws.peerId;
+        const remote = peers.filter((p) => p.id !== myWsId);
+        this.wsRemotePeerIds = new Set(remote.map((p) => p.id));
+        const count = this.onlinePeerCount;
+        if (count > 0 && this.liveRemotePeerIds.size === 0 && remote.length > 0) {
+          this.opts.onPresenceChange(
+            'online',
+            { id: this.opts.expectedRemoteDeviceId || remote[0].id, label: sanitizeLabel(remote[0].label) },
+            count
+          );
+        }
+      },
+      onClipboardBroadcast: (item) => {
+        if (this.closed) return;
+        if (item.payload && typeof item.payload === 'object') {
+          void this.handleSharedTextEnvelope(item.payload as EncryptedEnvelope);
+        }
+      },
+    });
+    this.wsClient = ws;
+    ws.connect();
+  }
+
+  private attachResumeListeners(): void {
+    if (this.cleanupResumeListeners || typeof window === 'undefined') return;
+    const onWake = () => {
+      if (this.closed) return;
+      this.refreshConnection();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        onWake();
+      }
+    };
+    window.addEventListener('online', onWake);
+    window.addEventListener('sharepro:resume', onWake);
+    document.addEventListener('visibilitychange', onVisibility);
+    this.cleanupResumeListeners = () => {
+      window.removeEventListener('online', onWake);
+      window.removeEventListener('sharepro:resume', onWake);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }
+
+  refreshConnection(): void {
+    if (this.closed) return;
+    this.wsClient?.requestClipboardSync();
+    if (!this.connected) {
+      this.retryAttempt = 0;
+      void this.connect();
+      return;
+    }
+    const peerRef = doc(db, 'rooms', this.opts.linkCode, 'peers', this.opts.myDeviceId);
+    void setDoc(
+      peerRef,
+      {
+        id: this.opts.myDeviceId,
+        role: this.firestoreRole,
+        label: sanitizeLabel(this.opts.myName),
+        joinedAt: Date.now(),
+      },
+      { merge: true }
+    ).catch(() => {});
+    if (this.unsubscribers.length === 0) {
+      this.attachListeners();
+    }
+  }
+
+  private scheduleListenerRetry(): void {
+    if (this.closed || this.listenerRetryTimer !== null) return;
+    const delayMs = Math.min(12_000, 1_500 * Math.pow(1.6, this.listenerRetryAttempt));
+    this.listenerRetryAttempt = Math.min(this.listenerRetryAttempt + 1, 6);
+    this.listenerRetryTimer = window.setTimeout(() => {
+      this.listenerRetryTimer = null;
+      if (!this.closed && this.connected) {
+        this.attachListeners();
+      }
+    }, delayMs);
+  }
+
   private scheduleReconnect(): void {
     if (this.closed || this.retryTimer !== null) return;
-    const delayMs = Math.min(20_000, 3_000 * Math.pow(1.5, this.retryAttempt));
+    const delayMs = Math.min(15_000, 1_500 * Math.pow(1.5, this.retryAttempt));
     this.retryAttempt = Math.min(this.retryAttempt + 1, 6);
     this.retryTimer = window.setTimeout(() => {
       this.retryTimer = null;
@@ -206,6 +323,8 @@ export class PairRoomClient {
       window.clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
+    this.attachResumeListeners();
+    this.ensureWsClient();
     this.opts.onPresenceChange('connecting');
 
     try {
@@ -295,7 +414,7 @@ export class PairRoomClient {
           },
           { merge: true }
         ).catch(() => {});
-      }, 45_000);
+      }, 25_000);
     } catch (err) {
       if (!this.closed) {
         this.opts.onPresenceChange('offline');
@@ -339,20 +458,29 @@ export class PairRoomClient {
           }
         });
 
+        this.listenerRetryAttempt = 0;
         this.liveRemotePeerIds = nextRemoteIds;
+        const count = this.onlinePeerCount;
         if (matchedPeer) {
           this.lastRemotePeerId = matchedPeer.id;
-          this.opts.onPresenceChange('online', {
-            id: matchedPeer.id,
-            label: sanitizeLabel(matchedPeer.label),
-          });
-        } else {
-          this.opts.onPresenceChange('offline');
+          this.opts.onPresenceChange(
+            'online',
+            {
+              id: matchedPeer.id,
+              label: sanitizeLabel(matchedPeer.label),
+            },
+            count
+          );
+        } else if (count === 0) {
+          this.opts.onPresenceChange('offline', undefined, 0);
         }
       },
       () => {
         if (!this.closed) {
-          this.opts.onPresenceChange('offline');
+          if (this.onlinePeerCount === 0) {
+            this.opts.onPresenceChange('offline', undefined, 0);
+          }
+          this.scheduleListenerRetry();
         }
       }
     );
@@ -366,6 +494,7 @@ export class PairRoomClient {
       messagesQuery,
       (snapshot) => {
         if (this.closed) return;
+        this.listenerRetryAttempt = 0;
         const fresh: Array<{ id: string; data: PairMessageDoc }> = [];
         let inboxRemoved = false;
 
@@ -409,7 +538,9 @@ export class PairRoomClient {
         }
       },
       () => {
-        // Ignore transient listener disconnects
+        if (!this.closed) {
+          this.scheduleListenerRetry();
+        }
       }
     );
 
@@ -450,13 +581,15 @@ export class PairRoomClient {
     }
   }
 
-  private async handleSharedText(payloadJson: string): Promise<void> {
-    if (!this.cryptoKey || this.closed) return;
+  private async handleSharedTextEnvelope(envelope: EncryptedEnvelope): Promise<void> {
+    if (this.closed) return;
     try {
-      const envelope = JSON.parse(payloadJson) as EncryptedEnvelope;
       if (!envelope || typeof envelope.iv !== 'string' || typeof envelope.data !== 'string') return;
-      const decoded = await decryptJson<PairControlMessage>(this.cryptoKey, envelope);
+      const key = this.cryptoKey ?? (await importRoomKey(this.opts.sharedKeyBase64));
+      this.cryptoKey = key;
+      const decoded = await decryptJson<PairControlMessage>(key, envelope);
       if (!decoded || decoded.kind !== 'inbox:text' || this.closed) return;
+      if (!this.rememberTextId(decoded.textId)) return;
       this.opts.onTextReceived?.({
         id: decoded.textId,
         direction: 'received',
@@ -466,6 +599,16 @@ export class PairRoomClient {
       });
     } catch {
       // Ignore tampered or mismatched text payloads
+    }
+  }
+
+  private async handleSharedText(payloadJson: string): Promise<void> {
+    if (this.closed) return;
+    try {
+      const envelope = JSON.parse(payloadJson) as EncryptedEnvelope;
+      await this.handleSharedTextEnvelope(envelope);
+    } catch {
+      // Ignore malformed JSON payloads
     }
   }
 
@@ -511,11 +654,24 @@ export class PairRoomClient {
     toName?: string
   ): Promise<SharedTextMessage | null> {
     if (this.closed) return null;
-    const recipient = targetPeerId || this.onlineRemotePeerId || this.opts.expectedRemoteDeviceId;
-    if (!recipient) return null;
 
     const text = rawText.slice(0, MAX_SHARED_TEXT_CHARS);
     if (!text.trim()) return null;
+
+    // Collect EVERY connected peer so Copy Send broadcasts across all mobile & desktop devices
+    const targetIds = new Set<string>();
+    for (const liveId of this.liveRemotePeerIds) {
+      if (liveId && liveId !== this.opts.myDeviceId) targetIds.add(liveId);
+    }
+    if (targetPeerId && targetPeerId !== this.opts.myDeviceId) {
+      targetIds.add(targetPeerId);
+    }
+    if (this.opts.expectedRemoteDeviceId && this.opts.expectedRemoteDeviceId !== this.opts.myDeviceId) {
+      targetIds.add(this.opts.expectedRemoteDeviceId);
+    }
+
+    const wsAvailable = Boolean(this.wsClient?.isAvailable);
+    if (targetIds.size === 0 && !wsAvailable) return null;
 
     const textId = randomMsgId().replace(/[^A-Za-z0-9_]/g, '').slice(0, 22);
     const sentAt = Date.now();
@@ -536,19 +692,48 @@ export class PairRoomClient {
       if (payloadJson.length > 125_000) {
         return null;
       }
-      await setDoc(doc(db, 'rooms', this.opts.linkCode, 'messages', `text_${textId}`), {
-        fromId: this.opts.myDeviceId,
-        targetId: recipient,
-        fromRole: this.firestoreRole,
-        type: 'control',
-        payloadJson,
-        createdAt: sentAt,
-      });
+
+      // Mark own textId as seen so echoed sync replays never duplicate it locally
+      this.rememberTextId(textId);
+
+      // 1) Instant zero-latency broadcast across ALL connected WebSocket peers
+      const sentViaWs = this.wsClient ? this.wsClient.broadcastClipboard(textId, envelope) : false;
+
+      // 2) Parallel durable fan-out to ALL known Firestore peer IDs (for APK/Desktop & offline delivery)
+      const recipients = Array.from(targetIds);
+      let firestoreOk = false;
+      if (recipients.length > 0) {
+        const results = await Promise.allSettled(
+          recipients.map((recipient, idx) => {
+            const docId =
+              recipients.length === 1
+                ? `text_${textId}`
+                : `text_${textId}_${String(idx)}`;
+            return setDoc(doc(db, 'rooms', this.opts.linkCode, 'messages', docId), {
+              fromId: this.opts.myDeviceId,
+              targetId: recipient,
+              fromRole: this.firestoreRole,
+              type: 'control',
+              payloadJson,
+              createdAt: sentAt,
+            });
+          })
+        );
+        firestoreOk = results.some((r) => r.status === 'fulfilled');
+      }
+
+      if (!sentViaWs && !firestoreOk) {
+        return null;
+      }
+
       return {
         id: textId,
         direction: 'sent',
         fromName,
-        toName,
+        toName:
+          recipients.length > 1
+            ? `${recipients.length} devices`
+            : toName,
         text,
         sentAt,
       };
@@ -709,10 +894,18 @@ export class PairRoomClient {
       window.clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
+    if (this.listenerRetryTimer !== null) {
+      window.clearTimeout(this.listenerRetryTimer);
+      this.listenerRetryTimer = null;
+    }
     if (this.heartbeatTimer !== null) {
       window.clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+    this.cleanupResumeListeners?.();
+    this.cleanupResumeListeners = null;
+    this.wsClient?.close();
+    this.wsClient = null;
     this.stopListeners();
     if (this.connected) {
       // Remove only our own peer presence doc — keep room alive for future automatic reconnects
