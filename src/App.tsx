@@ -14,6 +14,7 @@ import type {
   ReceivedFileBlob,
   ReceiverStatus,
   SenderStatus,
+  SharedTextMessage,
   TransferManifest,
   TransferMetrics,
   TransportMode,
@@ -39,6 +40,7 @@ import {
   detectDeviceLabel,
   detectDeviceType,
   filesToQueuedItems,
+  formatBytes,
   getPresetCategory,
   normalizeRoomCode,
   readDroppedFiles,
@@ -51,16 +53,20 @@ import {
 } from './lib/pairClient';
 import { consumePendingSharedFiles } from './lib/shareTargetStore';
 import {
+  appendSharedText,
   appendTransferHistory,
   clearPairedDevice,
+  clearSharedTexts,
   clearTransferHistory,
   getOrCreateDeviceId,
   loadCustomDeviceName,
   loadPairedDevice,
+  loadSharedTexts,
   loadSoundEnabled,
   loadTransferHistory,
   loadTurboEnabled,
   removeHistoryEntry,
+  removeSharedText,
   saveCustomDeviceName,
   savePairedDevice,
   saveSoundEnabled,
@@ -71,6 +77,10 @@ import {
   playTransferCompleteSound,
   unlockAudio,
 } from './lib/sounds';
+import {
+  requestTransferNotificationPermission,
+  sendTransferNotification,
+} from './lib/notifications';
 import { useScreenWakeLock } from './lib/wakeLock';
 import {
   PeerLink,
@@ -92,6 +102,7 @@ import { ReceivePanel } from './components/ReceivePanel';
 import { HistoryPanel } from './components/HistoryPanel';
 import { SecurityPanel } from './components/SecurityPanel';
 import { GlobalDropOverlay } from './components/GlobalDropOverlay';
+import { CopySendModal } from './components/CopySendModal';
 
 const EMPTY_METRICS: TransferMetrics = {
   bytesTransferred: 0,
@@ -182,14 +193,21 @@ export default function App() {
   const prevPairedPresenceRef = useRef<PairedPresence>(pairedPresence);
   const prevSenderStatusRef = useRef<SenderStatus>('idle');
   const prevReceiverStatusRef = useRef<ReceiverStatus>('idle');
+  const [copySendOpen, setCopySendOpen] = useState(false);
+  const [sharedTexts, setSharedTexts] = useState<SharedTextMessage[]>(() => loadSharedTexts());
+  const [unreadTextCount, setUnreadTextCount] = useState(0);
+  const copySendOpenRef = useRef(false);
+  const seenInboxIdsRef = useRef<Set<string>>(new Set());
+  copySendOpenRef.current = copySendOpen;
   pairedDeviceRef.current = pairedDevice;
   pairedPresenceRef.current = pairedPresence;
   soundEnabledRef.current = soundEnabled;
 
-  // Unlock Web Audio on first user interaction so async chimes play cleanly on mobile/desktop
+  // Unlock Web Audio & request notification permission on first user interaction
   useEffect(() => {
     const onFirstGesture = () => {
       unlockAudio();
+      void requestTransferNotificationPermission();
       window.removeEventListener('pointerdown', onFirstGesture);
       window.removeEventListener('keydown', onFirstGesture);
     };
@@ -645,6 +663,44 @@ export default function App() {
         onInboxChange: (items) => {
           if (pairClientRef.current !== client) return;
           setOfflineInboxItems(items);
+          let newest: OfflineInboxItem | null = null;
+          for (const item of items) {
+            if (!seenInboxIdsRef.current.has(item.inboxId)) {
+              seenInboxIdsRef.current.add(item.inboxId);
+              if (!newest || item.sentAt > newest.sentAt) {
+                newest = item;
+              }
+            }
+          }
+          if (newest) {
+            if (soundEnabledRef.current) {
+              playTransferCompleteSound();
+            }
+            sendTransferNotification(
+              `File received from ${newest.fromName}`,
+              `${newest.name} (${formatBytes(newest.size)}) is ready to download.`,
+              { forceWhenVisible: false }
+            );
+          }
+        },
+        onTextReceived: (textItem) => {
+          if (pairClientRef.current !== client) return;
+          setSharedTexts(appendSharedText(textItem));
+          if (!copySendOpenRef.current) {
+            setUnreadTextCount((prev) => prev + 1);
+          }
+          if (soundEnabledRef.current) {
+            playDeviceConnectedSound();
+          }
+          const snippet =
+            textItem.text.length > 90
+              ? `${textItem.text.slice(0, 90).replace(/\s+/g, ' ')}…`
+              : textItem.text.replace(/\s+/g, ' ');
+          sendTransferNotification(
+            `Copied text from ${textItem.fromName}`,
+            snippet,
+            { forceWhenVisible: false }
+          );
         },
         onPresenceChange: (presence, remotePeer) => {
           if (pairClientRef.current !== client) return;
@@ -775,6 +831,14 @@ export default function App() {
             setActiveTab('receive');
             setCodeInput(notice.roomCode);
             setKeyInput(notice.roomKey);
+            if (soundEnabledRef.current) {
+              playDeviceConnectedSound();
+            }
+            sendTransferNotification(
+              `Incoming file from ${notice.fromName}`,
+              `${notice.fileCount === 1 ? notice.previewName : `${notice.fileCount} files`} (${formatBytes(notice.totalBytes)})`,
+              { forceWhenVisible: false }
+            );
             void connectReceiverRef.current(notice.roomCode, notice.roomKey, true);
           }
         },
@@ -2325,12 +2389,26 @@ export default function App() {
     [completeGuestPairing, connectReceiver]
   );
 
-  const handleNewTransfer = () => {
-    handleResetSender();
-    setActiveTab('send');
-  };
+  const handleOpenCopySend = useCallback(() => {
+    setCopySendOpen(true);
+    setUnreadTextCount(0);
+  }, []);
 
-  // Play subtle completion chime & send background notification if allowed
+  const handleSendSharedText = useCallback(async (rawText: string): Promise<boolean> => {
+    const client = pairClientRef.current;
+    const paired = pairedDeviceRef.current;
+    if (!client || !paired) return false;
+    const sent = await client.sendTextToPairedDevice(
+      rawText,
+      client.onlineRemotePeerId || paired.remoteDeviceId,
+      paired.remoteName
+    );
+    if (!sent) return false;
+    setSharedTexts(appendSharedText(sent));
+    return true;
+  }, []);
+
+  // Play subtle completion chime & send background / lock-screen notification
   useEffect(() => {
     const prev = prevSenderStatusRef.current;
     prevSenderStatusRef.current = senderStatus;
@@ -2338,19 +2416,10 @@ export default function App() {
       if (soundEnabledRef.current) {
         playTransferCompleteSound();
       }
-      if (
-        typeof Notification !== 'undefined' &&
-        Notification.permission === 'granted' &&
-        document.visibilityState !== 'visible'
-      ) {
-        try {
-          new Notification('SharePro transfer complete', {
-            body: 'Your files finished sending securely.',
-          });
-        } catch {
-          // Ignore browser notification restrictions
-        }
-      }
+      sendTransferNotification(
+        'SharePro transfer complete',
+        'Your files finished sending securely.'
+      );
     }
   }, [senderStatus]);
 
@@ -2361,21 +2430,15 @@ export default function App() {
       if (soundEnabledRef.current) {
         playTransferCompleteSound();
       }
-      if (
-        typeof Notification !== 'undefined' &&
-        Notification.permission === 'granted' &&
-        document.visibilityState !== 'visible'
-      ) {
-        try {
-          new Notification('SharePro download complete', {
-            body: 'All received files are ready on your device.',
-          });
-        } catch {
-          // Ignore browser notification restrictions
-        }
-      }
+      const firstName = receivedBlobs[0]?.name || receiveManifest?.files[0]?.name || 'Your files';
+      const totalFiles = receivedBlobs.length || receiveManifest?.files.length || 1;
+      const body =
+        totalFiles === 1
+          ? `${firstName} has been received on your device.`
+          : `${totalFiles} files (${firstName} and more) have been received.`;
+      sendTransferNotification('File received — SharePro', body);
     }
-  }, [receiverStatus]);
+  }, [receiverStatus, receivedBlobs, receiveManifest]);
 
   return (
     <div className="min-h-[100dvh] flex flex-col bg-[#C1CAD2] text-[#1E293B] transition-colors duration-200">
@@ -2384,7 +2447,8 @@ export default function App() {
       <Header
         activeTab={activeTab}
         onSelectTab={setActiveTab}
-        onNewTransfer={handleNewTransfer}
+        onOpenCopySend={handleOpenCopySend}
+        unreadTextCount={unreadTextCount}
         soundEnabled={soundEnabled}
         onToggleSound={handleToggleSound}
       />
@@ -2532,6 +2596,21 @@ export default function App() {
           <span>{myDeviceName}</span>
         </div>
       </footer>
+
+      <CopySendModal
+        open={copySendOpen}
+        onClose={() => setCopySendOpen(false)}
+        pairedDevice={pairedDevice}
+        pairedPresence={pairedPresence}
+        texts={sharedTexts}
+        onSendText={handleSendSharedText}
+        onDeleteText={(id) => setSharedTexts(removeSharedText(id))}
+        onClearTexts={() => {
+          clearSharedTexts();
+          setSharedTexts([]);
+        }}
+        onOpenPairing={() => setActiveTab('receive')}
+      />
     </div>
   );
 }

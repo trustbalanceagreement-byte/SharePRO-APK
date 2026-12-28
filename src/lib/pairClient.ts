@@ -25,9 +25,11 @@ import type {
   IncomingTransferNotice,
   OfflineInboxItem,
   PairedPresence,
+  SharedTextMessage,
 } from '../types/share';
 
 export const MAX_OFFLINE_INBOX_BYTES = 15 * 1024 * 1024; // 15 MB per batch for offline Firestore inbox
+export const MAX_SHARED_TEXT_CHARS = 60_000;
 const INBOX_CHUNK_SIZE = 64 * 1024; // 64 KB raw (~86 KB base64URL, well under 200 KB rule limit)
 
 export type PairControlMessage =
@@ -68,6 +70,13 @@ export type PairControlMessage =
       type: string;
       totalChunks: number;
       chunkPrefix: string;
+      sentAt: number;
+    }
+  | {
+      kind: 'inbox:text';
+      textId: string;
+      fromName: string;
+      text: string;
       sentAt: number;
     };
 
@@ -114,6 +123,7 @@ export interface PairRoomClientOptions {
   onPresenceChange: (presence: PairedPresence, remotePeer?: { id: string; label: string }) => void;
   onMessage: (fromId: string, message: PairControlMessage) => void;
   onInboxChange?: (items: OfflineInboxItem[]) => void;
+  onTextReceived?: (item: SharedTextMessage) => void;
   onError?: (message: string) => void;
 }
 
@@ -382,6 +392,13 @@ export class PairRoomClient {
             }
             continue;
           }
+          if (item.id.startsWith('text_')) {
+            void deleteDoc(doc(db, 'rooms', code, 'messages', item.id)).catch(() => {});
+            if (item.data.fromId !== myId) {
+              void this.handleSharedText(item.data.payloadJson);
+            }
+            continue;
+          }
           void deleteDoc(doc(db, 'rooms', code, 'messages', item.id)).catch(() => {});
           if (item.data.fromId === myId) continue;
           void this.handleEncryptedPayload(item.data.fromId, item.data.payloadJson);
@@ -429,6 +446,25 @@ export class PairRoomClient {
     }
   }
 
+  private async handleSharedText(payloadJson: string): Promise<void> {
+    if (!this.cryptoKey || this.closed) return;
+    try {
+      const envelope = JSON.parse(payloadJson) as EncryptedEnvelope;
+      if (!envelope || typeof envelope.iv !== 'string' || typeof envelope.data !== 'string') return;
+      const decoded = await decryptJson<PairControlMessage>(this.cryptoKey, envelope);
+      if (!decoded || decoded.kind !== 'inbox:text' || this.closed) return;
+      this.opts.onTextReceived?.({
+        id: decoded.textId,
+        direction: 'received',
+        fromName: sanitizeLabel(decoded.fromName),
+        text: decoded.text,
+        sentAt: decoded.sentAt || Date.now(),
+      });
+    } catch {
+      // Ignore tampered or mismatched text payloads
+    }
+  }
+
   private async handleEncryptedPayload(fromId: string, payloadJson: string): Promise<void> {
     if (!this.cryptoKey || this.closed) return;
     try {
@@ -462,6 +498,56 @@ export class PairRoomClient {
       return true;
     } catch {
       return false;
+    }
+  }
+
+  async sendTextToPairedDevice(
+    rawText: string,
+    targetPeerId?: string,
+    toName?: string
+  ): Promise<SharedTextMessage | null> {
+    if (this.closed || !this.cryptoKey) return null;
+    const recipient = targetPeerId || this.onlineRemotePeerId || this.opts.expectedRemoteDeviceId;
+    if (!recipient) return null;
+
+    const text = rawText.slice(0, MAX_SHARED_TEXT_CHARS);
+    if (!text.trim()) return null;
+
+    const textId = randomMsgId().replace(/[^A-Za-z0-9_]/g, '').slice(0, 22);
+    const sentAt = Date.now();
+    const fromName = sanitizeLabel(this.opts.myName);
+    const message: PairControlMessage = {
+      kind: 'inbox:text',
+      textId,
+      fromName,
+      text,
+      sentAt,
+    };
+
+    try {
+      const envelope = await encryptJson(this.cryptoKey, message);
+      const payloadJson = JSON.stringify(envelope);
+      if (payloadJson.length > 125_000) {
+        return null;
+      }
+      await setDoc(doc(db, 'rooms', this.opts.linkCode, 'messages', `text_${textId}`), {
+        fromId: this.opts.myDeviceId,
+        targetId: recipient,
+        fromRole: this.firestoreRole,
+        type: 'control',
+        payloadJson,
+        createdAt: sentAt,
+      });
+      return {
+        id: textId,
+        direction: 'sent',
+        fromName,
+        toName,
+        text,
+        sentAt,
+      };
+    } catch {
+      return null;
     }
   }
 

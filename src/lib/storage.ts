@@ -206,4 +206,56 @@ export function saveTurboEnabled(enabled: boolean): void {
   }
 }
 
+const SHARED_TEXTS_KEY = 'sharepro.sharedTexts.v1';
+const MAX_SHARED_TEXT_ENTRIES = 50;
 
+export function loadSharedTexts(): import('../types/share').SharedTextMessage[] {
+  try {
+    const raw = localStorage.getItem(SHARED_TEXTS_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is import('../types/share').SharedTextMessage =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof (item as import('../types/share').SharedTextMessage).id === 'string' &&
+        typeof (item as import('../types/share').SharedTextMessage).text === 'string' &&
+        ((item as import('../types/share').SharedTextMessage).direction === 'sent' ||
+          (item as import('../types/share').SharedTextMessage).direction === 'received')
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function appendSharedText(
+  entry: import('../types/share').SharedTextMessage
+): import('../types/share').SharedTextMessage[] {
+  const existing = loadSharedTexts().filter((item) => item.id !== entry.id);
+  const next = [entry, ...existing].slice(0, MAX_SHARED_TEXT_ENTRIES);
+  try {
+    localStorage.setItem(SHARED_TEXTS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota issues
+  }
+  return next;
+}
+
+export function removeSharedText(id: string): import('../types/share').SharedTextMessage[] {
+  const next = loadSharedTexts().filter((item) => item.id !== id);
+  try {
+    localStorage.setItem(SHARED_TEXTS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore
+  }
+  return next;
+}
+
+export function clearSharedTexts(): void {
+  try {
+    localStorage.removeItem(SHARED_TEXTS_KEY);
+  } catch {
+    // Ignore
+  }
+}

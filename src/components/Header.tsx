@@ -1,12 +1,13 @@
 import { useState } from 'react';
-import { Clock, Download, Plus, Share, ShieldCheck, Smartphone, Upload, Volume2, VolumeX, X } from 'lucide-react';
+import { ClipboardCopy, Clock, Download, Plus, Share, ShieldCheck, Smartphone, Upload, Volume2, VolumeX, X } from 'lucide-react';
 import type { AppTab } from '../types/share';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
 interface HeaderProps {
   activeTab: AppTab;
   onSelectTab: (tab: AppTab) => void;
-  onNewTransfer: () => void;
+  onOpenCopySend: () => void;
+  unreadTextCount: number;
   soundEnabled: boolean;
   onToggleSound: () => void;
 }
@@ -21,7 +22,8 @@ const NAV_ITEMS: Array<{ id: AppTab; label: string; icon: typeof Upload }> = [
 export function Header({
   activeTab,
   onSelectTab,
-  onNewTransfer,
+  onOpenCopySend,
+  unreadTextCount,
   soundEnabled,
   onToggleSound,
 }: HeaderProps) {
@@ -112,10 +114,19 @@ export function Header({
 
             <button
               type="button"
-              onClick={onNewTransfer}
-              className="min-h-[40px] px-3 sm:px-4 py-2 text-xs sm:text-sm font-semibold text-[#0F172A] bg-[#B2D902] hover:bg-[#9EC200] active:scale-[0.98] rounded-lg transition-all whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#526700] focus-visible:ring-offset-2 focus-visible:ring-offset-[#C1CAD2]"
+              onClick={onOpenCopySend}
+              className="relative inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 sm:px-4 py-2 text-xs sm:text-sm font-semibold text-[#0F172A] bg-[#B2D902] hover:bg-[#9EC200] active:scale-[0.98] rounded-lg transition-all whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#526700] focus-visible:ring-offset-2 focus-visible:ring-offset-[#C1CAD2]"
             >
-              New Share
+              <ClipboardCopy className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" aria-hidden="true" />
+              <span>Copy Send</span>
+              {unreadTextCount > 0 && (
+                <span
+                  aria-label={`${unreadTextCount} unread text`}
+                  className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#0F172A] px-1.5 text-[10px] font-bold leading-none text-[#B2D902] tabular-nums"
+                >
+                  {unreadTextCount > 9 ? '9+' : unreadTextCount}
+                </span>
+              )}
             </button>
           </div>
         </div>

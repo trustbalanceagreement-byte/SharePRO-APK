@@ -149,4 +149,11 @@ export interface OfflineInboxItem {
   sentAt: number;
 }
 
-
+export interface SharedTextMessage {
+  id: string;
+  direction: 'sent' | 'received';
+  fromName: string;
+  toName?: string;
+  text: string;
+  sentAt: number;
+}
