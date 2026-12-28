@@ -94,9 +94,9 @@ export function Header({
               className="inline-flex h-10 w-10 items-center justify-center rounded-lg text-[#334155] hover:bg-[#AEBAC5]/55 hover:text-[#0F172A] transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#526700]"
             >
               {soundEnabled ? (
-                <Volume2 className="h-[18px] w-[18px]" aria-hidden="true" />
+                <Volume2 className="hidden h-[18px] w-[18px]" aria-hidden="true" />
               ) : (
-                <VolumeX className="h-[18px] w-[18px]" aria-hidden="true" />
+                <VolumeX className="hidden h-[18px] w-[18px]" aria-hidden="true" />
               )}
             </button>
 

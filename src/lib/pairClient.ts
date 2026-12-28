@@ -242,7 +242,7 @@ export class PairRoomClient {
         const snap = await getDoc(roomRef);
         if (this.closed) return;
 
-        if (!snap.exists() || snap.data()?.status === 'closed') {
+        if (!snap.exists()) {
           await Promise.all([
             setDoc(roomRef, {
               roomCode: code,
@@ -260,7 +260,11 @@ export class PairRoomClient {
             }),
           ]);
         } else {
-          void updateDoc(roomRef, { lastActivityAt: now }).catch(() => {});
+          const roomUpdate =
+            snap.data()?.status === 'closed'
+              ? { status: 'open', lastActivityAt: now }
+              : { lastActivityAt: now };
+          void updateDoc(roomRef, roomUpdate).catch(() => {});
           await setDoc(peerRef, {
             id: myId,
             role: this.firestoreRole,
@@ -506,7 +510,7 @@ export class PairRoomClient {
     targetPeerId?: string,
     toName?: string
   ): Promise<SharedTextMessage | null> {
-    if (this.closed || !this.cryptoKey) return null;
+    if (this.closed) return null;
     const recipient = targetPeerId || this.onlineRemotePeerId || this.opts.expectedRemoteDeviceId;
     if (!recipient) return null;
 
@@ -525,7 +529,9 @@ export class PairRoomClient {
     };
 
     try {
-      const envelope = await encryptJson(this.cryptoKey, message);
+      const key = this.cryptoKey ?? (await importRoomKey(this.opts.sharedKeyBase64));
+      this.cryptoKey = key;
+      const envelope = await encryptJson(key, message);
       const payloadJson = JSON.stringify(envelope);
       if (payloadJson.length > 125_000) {
         return null;

@@ -965,6 +965,9 @@ export class PeerLink {
   }
 
   getMaxChunkSizeBytes(): number {
+    if (this.transport === 'relay') {
+      return Math.min(CHUNK_SIZE_BYTES, 128 * 1024);
+    }
     if (this.transport === 'p2p' && this.pc?.sctp?.maxMessageSize) {
       const safe = Math.floor(this.pc.sctp.maxMessageSize) - 64;
       if (safe > 16 * 1024) {

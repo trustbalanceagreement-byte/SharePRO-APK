@@ -1,6 +1,6 @@
 import type { EncryptedEnvelope, SelfCheckResult } from '../types/share';
 
-export const CHUNK_SIZE_BYTES = 192 * 1024; // 192 KB chunks fit safely inside WebRTC SCTP & Firestore 1 MiB limits
+export const CHUNK_SIZE_BYTES = 128 * 1024; // 128 KB (~175 KB base64url encrypted) fits safely inside Firestore 200,000-char rule & WebRTC SCTP limits
 const PBKDF2_ITERATIONS = 200_000;
 const IV_BYTES = 12;
 const SALT_BYTES = 16;
