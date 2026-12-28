@@ -334,8 +334,8 @@ export function SendPanel({
       />
 
       {!isSessionActive ? (
-        <div className="mx-auto max-w-3xl">
-          <div className="rounded-2xl border border-[#AEBAC5] bg-[#F1F4F6] p-4 sm:p-6 shadow-[0_1px_2px_rgba(15,23,42,0.06)]">
+        <div className="mx-auto mt-[41px] max-w-3xl">
+          <div className="mt-[41px] rounded-2xl border border-[#AEBAC5] bg-[#F1F4F6] p-4 sm:p-6 shadow-[0_1px_2px_rgba(15,23,42,0.06)]">
             {/* Always-visible Wi-Fi / Hotspot Direct LAN Turbo button */}
             <div className="mb-3.5 flex items-center justify-between gap-2.5">
               <span className="text-xs font-medium text-[#4C5B6E] truncate">
